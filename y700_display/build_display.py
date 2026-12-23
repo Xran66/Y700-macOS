@@ -133,7 +133,13 @@ def display_args(s):
 
 def build(extra=None,out=None,project_dir=None,boot_args_fn=None,extra_modules=()):
     if not __debug__: raise RuntimeError('requires assertions')
-    av.stage();av.lamps();av.audio(False);specialize()
+    av.stage()
+    # Sm8750Gpu is compiled in the main build tree (tools/build desktop); keep the fresh
+    # objects so kernel patches such as the NativeMetal tunnel handler are linked in.
+    fresh_gpu=av.B/'native-kexts/Sm8750Gpu'
+    if fresh_gpu.is_dir():
+        shutil.copytree(fresh_gpu,work/'native-kexts/Sm8750Gpu',dirs_exist_ok=True)
+    av.lamps();av.audio(False);specialize()
     if extra is not None: extra()
     if '--check' in sys.argv: return
     coll=av.REPO/'tools/build-support/collection.py'

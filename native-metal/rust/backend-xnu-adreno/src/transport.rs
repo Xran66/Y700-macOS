@@ -151,6 +151,8 @@ pub mod iokit {
 
     enum TransportChannel {
         Tunnel { selector: u32 },
+        /// Y700 v0.14.0 kernel: no tunnel/mailbox handler, the selector itself is the ABI method (1..16).
+        Direct,
         Mailbox { base: *mut u32, seq: u32, poisoned: bool },
     }
 
@@ -358,6 +360,27 @@ pub mod iokit {
                 });
             }
 
+            // No tunnel selector admitted: the Y700 v0.14.0 `adreno830` driver serves the ABI
+            // methods as direct selectors 1..16 (no NTNL header). Probe Query (method 1).
+            let mut direct_params = NativeAdrenoAbiParams::default();
+            let mut direct_len = size_of::<NativeAdrenoAbiParams>();
+            let direct_kr = unsafe {
+                IOConnectCallStructMethod(
+                    connect,
+                    method::QUERY,
+                    core::ptr::null(),
+                    0,
+                    (&mut direct_params as *mut NativeAdrenoAbiParams).cast::<u8>(),
+                    &mut direct_len,
+                )
+            };
+            if direct_kr == KERN_SUCCESS && direct_params.abi_version == NATIVE_ADRENO_ABI_VERSION {
+                return Ok(Self {
+                    connect,
+                    channel: TransportChannel::Direct,
+                });
+            }
+
             // No selector in 0..256 admitted by sandbox: try `0xC0DE` mailbox fallback
             // (`NativeAdrenoUserTest.h:83-88`).
             let mut addr: MachVmAddress = 0;
@@ -413,7 +436,7 @@ pub mod iokit {
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
             match self.channel {
                 TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
-                TransportChannel::Mailbox { .. } => None,
+                TransportChannel::Direct | TransportChannel::Mailbox { .. } => None,
             }
         }
 
@@ -529,6 +552,36 @@ pub mod iokit {
             match &mut self.channel {
                 TransportChannel::Mailbox { base, seq, poisoned } => {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
+                }
+                TransportChannel::Direct => {
+                    let mut out_len = output.len();
+                    let (out_ptr, out_len_ptr) = if out_len == 0 {
+                        (core::ptr::null_mut(), core::ptr::null_mut())
+                    } else {
+                        (output.as_mut_ptr(), &mut out_len as *mut usize)
+                    };
+                    let in_ptr = if input.is_empty() {
+                        core::ptr::null()
+                    } else {
+                        input.as_ptr()
+                    };
+                    let kr: IoReturn = unsafe {
+                        IOConnectCallStructMethod(
+                            self.connect,
+                            abi_method,
+                            in_ptr,
+                            input.len(),
+                            out_ptr,
+                            out_len_ptr,
+                        )
+                    };
+                    if kr != KERN_SUCCESS {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: kr,
+                        });
+                    }
+                    Ok(out_len)
                 }
                 TransportChannel::Tunnel { selector } => {
                     let total_len = 8 + input.len();

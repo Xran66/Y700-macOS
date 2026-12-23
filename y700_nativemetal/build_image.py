@@ -112,7 +112,14 @@ def install_bundle(bundle: Path, build_dir: Path) -> None:
             print(f"==> NativeMetal bundle already installed at {target}")
     else:
         shutil.copytree(bundle, target, symlinks=True)
-    print(f"==> Installed NativeMetal bundle into {target}")
+    # NativeMetal V2's NativeAdrenoMetalDevice only publishes its Metal device when this
+    # marker file is readable beside the bundle (Link Contract §1.2); the old metal2vulkan
+    # bundle did not require it.
+    marker = gfx / "NativeAdrenoMetal.publish"
+    marker.write_text(json.dumps({"backend": "native-metal-v2",
+                                  "stack": "air-to-nir+pm4-a740+pm4-a830"},
+                                 sort_keys=True) + "\n")
+    print(f"==> Installed NativeMetal bundle into {target} (publish marker {marker})")
 
 
 def write_stamps(build_dir: Path) -> None:
@@ -128,6 +135,8 @@ def write_stamps(build_dir: Path) -> None:
     for group in build_mod["DRIVER_GROUPS"]:
         stamp = build_mod["_driver_stamp"](build_dir, group, persistent=True)
         stamp.parent.mkdir(parents=True, exist_ok=True)
+        # Reuse the hydrated prebuilt driver objects: y700_av/y700_display binary-patch some of
+        # them and the container cannot rebuild the GPU kext without the iPhoneOS 26.5 SDK.
         stamp.write_text(comp["drivers"][group])
     (build_dir / "erhai-esp.inputs.sha256").write_text(comp["firmware_esp"])
     (build_dir / ".stage0-version").write_text(comp["stage0"])

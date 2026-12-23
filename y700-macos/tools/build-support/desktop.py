@@ -189,6 +189,10 @@ def desktop_recipe(output, recipe, work, development=False):
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
         target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)
+    # NativeMetal V2 publishes its Metal device only when this marker sits beside the bundle.
+    publish = graphics / 'NativeAdrenoMetal.publish'
+    if publish.is_file():
+        add(publish, 'System/Library/Extensions/NativeAdrenoMetal.publish', mode=0o644)
     for name in ('adreno-firmware', 'erhai-metal-probe'):
         add(graphics / name, 'Library/PrivilegedHelperTools/' + name, mode=0o755)
     add(PROJECT / 'userland/firmware-loader/org.unixnu.adreno-firmware.plist',
