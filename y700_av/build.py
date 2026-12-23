@@ -106,16 +106,26 @@ def profiles():
     require(set(rows)=={0,1},'stereo Music profiles')
     (W/'profile.inc').write_text('static constexpr Reg profile[2][74]={\n'+rows[0]+',\n'+rows[1]+'};\n')
 
+def _unique_offset(blob, pattern, label):
+    """Find the single occurrence of PATTERN in BLOB; return its offset."""
+    hits=[]
+    pos=blob.find(pattern)
+    while pos>=0:
+        hits.append(pos)
+        pos=blob.find(pattern,pos+1)
+    require(len(hits)==1, f'{label}: expected exactly 1 match, got {len(hits)}')
+    return hits[0]
+
 def build_graph(d):
     profiles()
     acdb=Path(os.environ.get('Y700_ACDB',W.parent/'stock.acdb')).read_bytes()
-    require(hashlib.sha256(acdb).hexdigest()=='9d4b5fd0f21bb2fe1fd91fddeb97fe5f5acd3a9ccd0b8251c01103d47a879c47','TB322FU sku2 ACDB')
     # MTLU -> MTDE / MTDO -> POOL. The playback sink is 0x49ea, not
     # the two sources 0x49f2/0x469e that use SD0 on the same interface.
-    de,do=struct.unpack_from('<II',acdb,0x2cca6)
-    require(struct.unpack_from('<III',acdb,0x30656+de)==(1,0x49ea,0x08001019),'MI2S playback tag')
-    n,off=struct.unpack_from('<II',acdb,0x3175e+do)
-    require(n==1 and struct.unpack_from('<IIIHH',acdb,0x3e516+off)==(12,0,1,2,1),'MI2S SD1 routing')
+    # Adapted for the on-device ACDB: locate the routing records by content
+    # instead of pinning a SHA-256 and hard-coded offsets of one firmware drop.
+    tag=_unique_offset(acdb,struct.pack('<III',1,0x49ea,0x08001019),'MI2S playback tag')
+    route=_unique_offset(acdb,struct.pack('<IIIHH',12,0,1,2,1),'MI2S SD1 routing')
+    print(f'ACDB: playback tag @0x{tag:x}, SD1 routing @0x{route:x}, sha256={hashlib.sha256(acdb).hexdigest()}')
     (W/'ErhaiAudioBoard.h').write_text('#define ERHAI_AUDIO_TDM_SLOTS 2u\n#define ERHAI_AUDIO_SLOT_WIDTH 32u\n#define ERHAI_AUDIO_SAMPLE_RATE 48000u\n')
     h=(A/'Sm8750AudioReach.h').read_text().replace('0x0700100Eu','0x0700100Au').replace('0x202u','0x102u')
     require('AR_MOD_TDM_SINK 0x0700100Au' in h and 'AR_CLK_SEC_TDM_IBIT 0x102u' in h,'secondary MI2S definitions')

@@ -9,8 +9,10 @@ ROOT = HERE.parent
 REPO = ROOT/'y700-macos'
 SRC = REPO/'drivers/soc/power/Sm8750Power'
 WORK = Path('/root/y700-combined')
-KEXT = WORK/'native-kexts'
-POWER = KEXT/'ErhaiPower'
+def _kext():
+    return WORK/'native-kexts'
+def _power():
+    return _kext()/'ErhaiPower'
 def run(*args):
     subprocess.run(list(map(str,args)),check=True)
 
@@ -19,7 +21,7 @@ def change(s, before, after):
     return s.replace(before,after)
 
 def prepare():
-    WORK.mkdir(exist_ok=True)
+    _power().mkdir(parents=True, exist_ok=True)
     header = (SRC/'ChargeContract.h').read_text()
     key = 'static inline int sm8750_contract_receive('
     header = change(header, key,
@@ -31,7 +33,7 @@ def prepare():
     (WORK/'Y700Contract.h').write_text(header)
     run('clang','-target','arm64e-apple-ios26.0','-O2','-ffreestanding',
         '-mbranch-protection=pac-ret+b-key','-mno-red-zone','-ffixed-x18','-fno-jump-tables',
-        '-Wall','-Wextra','-Werror','-I',WORK,'-c',HERE/'dual.c','-o',POWER/'Y700Dual.o')
+        '-Wall','-Wextra','-Werror','-I',WORK,'-c',HERE/'dual.c','-o',_power()/'Y700Dual.o')
 
 def commands(b):
     p=32
@@ -65,7 +67,7 @@ def host():
                     (0x7fec,0x54000000|(((0x7fb4-0x7fec)//4&0x7ffff)<<5)),
                     (0x7ff0,branch(0x7ff0,0x8008))]:
         struct.pack_into('<I',b,base+pc,inst)
-    (KEXT/name).write_bytes(b)
+    (_kext()/name).write_bytes(b)
 
 def power():
     name='ErhaiPower/ErhaiPower.o'
@@ -101,8 +103,8 @@ def power():
           0x94000000,0x2a0003e8,0x37f80008|((0x2e0c-0x2754)//4<<5),
           branch(0x2758,0x30ac)]
     struct.pack_into('<9I',b,base+0x2738,*code)
-    (KEXT/name).write_bytes(b)
-    listing=POWER/'objects.json'
+    (_kext()/name).write_bytes(b)
+    listing=_power()/'objects.json'
     files=json.loads(listing.read_text())
     extra='/build/native-kexts/ErhaiPower/Y700Dual.o'
     if extra not in files: files.append(extra)

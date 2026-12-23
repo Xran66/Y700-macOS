@@ -102,10 +102,10 @@ def copy_into(source, disk, offset):
         for start, end in data_ranges(src, size):
             done = start
             while done < end:
-                if device:   # copy_file_range copies between regular files only
-                    done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
-                else:
-                    done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                chunk = os.pread(src.fileno(), min(end - done, 4 * MIB), done)
+                if not chunk:
+                    raise OSError(f'short read from {source} at {done}')
+                done += os.pwrite(dst.fileno(), chunk, offset + done)
 
 
 def volume_tools(mkapfs=None):

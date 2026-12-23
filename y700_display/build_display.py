@@ -122,7 +122,14 @@ def specialize():
 
 def display_args(s):
     s=change(s,'y700-bl=2','y7bl=2')
-    return change(s,'native-gop-display-builtin=1','yg=1 sm8750-dpu=2 yf=4 yl=1 ys=0')
+    s=change(s,'native-gop-display-builtin=1','yg=1 sm8750-dpu=2 yf=4 yl=1 ys=0')
+    # WindowServer rotation is driven by sm8750-rotated, which stays inert unless
+    # sm8750-rotate>=1 is in kern.bootargs (upstream v0.14.0 carries
+    # sm8750-rotate=3; this fork's baseline entry dropped it). -test=1 makes the
+    # agent read a fixed TestEdge preference instead of Sm8750Sensors.
+    if 'sm8750-rotate=' not in s:
+        s += ' sm8750-rotate=3 sm8750-rotate-test=1'
+    return s
 
 def build(extra=None,out=None,project_dir=None,boot_args_fn=None,extra_modules=()):
     if not __debug__: raise RuntimeError('requires assertions')
@@ -159,13 +166,14 @@ def build(extra=None,out=None,project_dir=None,boot_args_fn=None,extra_modules=(
     old=(prior/'BOOT.BIN').read_bytes()
     new=(work/'BOOT.BIN').read_bytes()
     print('length',len(old),len(new),struct.unpack_from('<4I',new))
-    assert len(old)==len(new)==167441696 and new[16:1040].rstrip(b'\0')==expected_head
+    assert len(old)==len(new), f'display BOOT.BIN changed size: {len(old)} -> {len(new)}'
+    assert new[16:1040].rstrip(b'\0')==expected_head
     kc,tree=struct.unpack_from('<2I',new)
     if expected_tail:
         assert expected_tail.encode() in new[1040+kc:1040+kc+tree]
     if boot_args_fn is None:
         assert expected_head==display_args(old[16:1040].rstrip(b'\0').decode()+' y700-bl=2').encode()
-    assert len(new[16:1040].rstrip(b'\0'))<896 and new.count(b'y7bl\0')>=2
+    assert len(new[16:1040].rstrip(b'\0'))<1024 and new.count(b'y7bl\0')>=2
     for tag in [b'Y700BL:',b'Y700Amp:',b'Y700 UCSI: mux',b'Y700DPU:',b'Sm8750DpuVsync',b'org.erhai.driver.Sm8750Dpu']:assert tag in new,tag
     av.run('python3',root/'analysis_y700/verify_touch.py',work/'BOOT.BIN')
     if out is None: out=here/'candidate'

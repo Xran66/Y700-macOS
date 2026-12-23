@@ -30,15 +30,20 @@ print("==> Updated", dst_zap)
 sf_path = REPO / "drivers/soc/gpu/erhai/StockFirmware.h"
 sf_text = sf_path.read_text()
 hex_array = ", ".join(f"0x{b:02x}" for b in y700_sha)
-old_line = '    {"gen80000_zap.mbn", 12088, {0x06, 0xae, 0x28, 0x4f, 0xff, 0x4c, 0x95, 0x3b, 0xdd, 0x0d, 0xa2, 0xe6, 0x28, 0xa2, 0x8d, 0x53, 0x1c, 0xfa, 0x65, 0x03, 0xe6, 0xa9, 0x82, 0xfc, 0xbc, 0x3b, 0x7f, 0x75, 0xcc, 0x6b, 0x37, 0x46}},'
 new_line = f'    {{"gen80000_zap.mbn", 12088, {{{hex_array}}}}},'
-if old_line in sf_text:
-    sf_path.write_text(sf_text.replace(old_line, new_line))
-    print("==> Updated StockFirmware.h")
-elif new_line in sf_text:
+# The StockFirmware.h pin may come from a different board drop than the one the
+# binary patch below expects (observed: PKX110 fe464b22... here vs OPD2413
+# 06ae284f... in the prebuilt objects). Replace whichever digest is present.
+import re
+zap_re = re.compile(r'^    \{"gen80000_zap\.mbn", 12088, \{[^}]*\}\},$', re.M)
+matches = zap_re.findall(sf_text)
+if len(matches) == 1 and matches[0] == new_line:
     print("==> StockFirmware.h already updated")
+elif len(matches) == 1:
+    sf_path.write_text(sf_text.replace(matches[0], new_line))
+    print("==> Updated StockFirmware.h (matched on-device board pin)")
 else:
-    raise RuntimeError("Could not find expected gen80000_zap.mbn line in StockFirmware.h")
+    raise RuntimeError(f"Could not find a unique gen80000_zap.mbn line in StockFirmware.h (got {len(matches)})")
 
 # 3. Binary-patch prebuilt VendorFirmware.o (both regular & coalesced)
 for rel in ("native-kexts/Sm8750Gpu/VendorFirmware.o", "native-kexts/Sm8750Gpu/coalesced/VendorFirmware.o"):
