@@ -30,7 +30,7 @@ jobs:
           python3 cpp/pm4-a830/tools/run_pm4_a830_tests.py
 
   bundle:
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
