@@ -84,6 +84,22 @@ python3 -B y700_sdhc/make_y700_sensor_pack.py \
 
 工具只读解析备份里的传感器注册表，不挂载分区，遇到不支持的格式或已有的输出文件会停止。制作本机的 EFI 系统分区时，将生成文件放在 `EFI/DARWIN/erhai-sensors.pack`。单独替换 `BOOT.BIN` 不会同时安装这个文件。请勿公开备份和生成的配置，也不要将一台平板的校准文件复用到另一台。
 
+## NativeMetal 图形栈（替换 metal2vulkan）
+
+仓库内置 `native-metal/` 为直连 `AIR -> NIR -> IR3 -> PM4` 的 NativeMetal（Adreno 830 / SM8750）源码，不再依赖预编译的 `metal2vulkan` + Turnip bundle。arm64e 的 `NativeAdrenoMetal.bundle` 由 `.github/workflows/native-metal.yml` 在 macOS runner 上构建：
+
+1. `native-metal/tools/build_mesa_macos.py` 构建固定 Mesa `85fda3b` 的 arm64e 静态编译器库（应用 `native-metal/patches/mesa-a830/`）；
+2. `native-metal/tools/build_bundle_macos.py` 编译 ObjC++ 前端、Rust FFI（`arm64e-apple-darwin`，nightly `-Zbuild-std`）、`pm4-a740` / `-DNM_PM4_TARGET_A830=1` 与 `air-to-nir`，链接并 ad-hoc 签名 bundle；
+3. 同一工作流在 Ubuntu 上跑 schema、Mesa pin、Rust 与 `pm4-a830` ASan/UBSan 回归。
+
+下载 `NativeAdrenoMetal-bundle` 产物后运行：
+
+```sh
+python3 y700_nativemetal/build_image.py --bundle /path/to/NativeAdrenoMetal.bundle
+```
+
+生成 `y700_nativemetal/candidate/`：`BOOT.BIN`、`esp-nativemetal.sparse`、`boot-elden-v4.img`（v4 头、1584 字节、`signature_size=0`、无 AVB footer）与 `flash.sh`。`boot_a/boot_b` 必须使用该 elden 风格 v4 镜像；`boot-hook.py --no-android` 生成的 v2 镜像仅能 `fastboot boot` 临时启动，写入分区后无法持久启动。
+
 ## 显示与性能
 
 两条 VIG 管线各负责 952 × 3040 像素，共用 CTL0。原生尺寸下使用硬件垂直同步和多缓冲翻页，启动时检查图层布局、步幅和缓冲区。[刷新率时序表](y700_refresh/refresh_table.h) 定义各档的面板与 DPU 参数。[cgmodes.c](y700_refresh/cgmodes.c) 可在 macOS 上枚举显示模式，不带参数时只查询。
