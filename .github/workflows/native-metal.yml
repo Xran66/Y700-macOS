@@ -1,0 +1,96 @@
+name: native-metal-bundle
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native-metal/**'
+      - '.github/workflows/native-metal.yml'
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Schema + Mesa pin checks
+        working-directory: native-metal
+        run: |
+          python3 tools/verify_schemas.py
+          python3 tools/verify_mesa_pin.py
+      - name: Rust host tests
+        working-directory: native-metal
+        run: cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno -p native-metal-v2-ffi --lib
+      - name: pm4-a830 emitter + descriptor tests (ASan/UBSan)
+        working-directory: native-metal
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libclang-rt-dev || sudo apt-get install -y -qq clang
+          python3 cpp/pm4-a830/tools/run_pm4_a830_tests.py
+
+  bundle:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain info
+        run: |
+          uname -a
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          clang++ --version
+          rustc --version
+          cargo --version
+      - name: Install build dependencies (meson/ninja/mako/bison)
+        run: |
+          brew install bison pkg-config || true
+          python3 -m venv "$RUNNER_TEMP/tools-venv"
+          "$RUNNER_TEMP/tools-venv/bin/pip" install -q --upgrade pip
+          "$RUNNER_TEMP/tools-venv/bin/pip" install -q meson ninja mako pyyaml packaging
+          echo "$RUNNER_TEMP/tools-venv/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+      - name: Install Rust nightly + rust-src (arm64e tier-3 target)
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup run nightly rustc --version
+      - name: Cache Mesa arm64e build
+        uses: actions/cache@v4
+        with:
+          path: native-metal/build/mesa-arm64e
+          key: mesa-arm64e-${{ hashFiles('native-metal/patches/mesa-a830/*.patch', 'native-metal/tools/build_mesa_macos.py') }}
+      - name: Build Mesa static compiler archives (arm64e)
+        working-directory: native-metal
+        run: |
+          python3 tools/build_mesa_macos.py --out-root build/mesa-arm64e --fetch --jobs "$(sysctl -n hw.ncpu)"
+      - name: Build NativeAdrenoMetal.bundle (arm64e)
+        working-directory: native-metal
+        run: |
+          python3 tools/build_bundle_macos.py \
+            --mesa-src build/mesa-arm64e/src \
+            --mesa-build build/mesa-arm64e/build \
+            --work build/bundle-work \
+            --output build/dist \
+            --jobs "$(sysctl -n hw.ncpu)"
+      - name: Verify bundle hygiene
+        working-directory: native-metal
+        run: |
+          BIN=build/dist/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+          lipo -info "$BIN"
+          otool -L "$BIN"
+          codesign -dv --verbose=4 build/dist/NativeAdrenoMetal.bundle
+          if otool -L "$BIN" | grep -iE 'vulkan|metal2vulkan|turnip|llvm'; then
+            echo "FAIL: forbidden dylib linkage" >&2; exit 1
+          fi
+          if nm -u "$BIN" | grep -iE 'vkCreate|vk_icd|metal2vulkan|LLVM'; then
+            echo "FAIL: forbidden undefined symbol" >&2; exit 1
+          fi
+          shasum -a 256 "$BIN" | tee build/dist/SHA256SUMS.txt
+      - name: Upload NativeAdrenoMetal.bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeAdrenoMetal-bundle
+          path: |
+            native-metal/build/dist/NativeAdrenoMetal.bundle
+            native-metal/build/dist/SHA256SUMS.txt
