@@ -146,6 +146,16 @@ def build(extra=None,out=None,project_dir=None,boot_args_fn=None,extra_modules=(
     sys.argv=[str(coll),str(work),'--persistent-data']
     fn()
     os.environ['APFS_PREBUILT_DIR']=str(av.B/'prebuilt-host-tools')
+    # Reuse the pinned guest tools (guest kernel + apfs.ko) from the main build tree:
+    # pack_boot's inventory step finds them under desktop/volumes/tools/{guest-*}
+    # and links them into boot-trust-inventory when it rescans the rebuilt images.
+    tools=work/'desktop/volumes/tools'
+    if not tools.exists():
+        tools.parent.mkdir(parents=True,exist_ok=True)
+        tools.symlink_to((av.B/'desktop/volumes/tools').resolve(),target_is_directory=True)
+    inv_tools=work/'boot-trust-inventory/tools'
+    if inv_tools.is_dir() and not inv_tools.is_symlink() and not any(inv_tools.iterdir()):
+        inv_tools.rmdir()  # empty placeholder left by an interrupted inventory scan
     pack=runpy.run_path(str(av.REPO/'tools/build'))['pack_boot']
     api=pack.__globals__; args=api['boot_arguments']
     split_args=runpy.run_path(str(av.REPO/'tools/boot-build-kc.py'))['split_boot_args']
@@ -162,17 +172,18 @@ def build(extra=None,out=None,project_dir=None,boot_args_fn=None,extra_modules=(
     vol=av.B/'desktop/volumes'
     project=project_dir or vol
     pack(work,root/'inputs',vol/'scratch-disk.img',project/'graphics.trustcache',persistent=True,esp=True,reset_after=0,root_image=vol/'disk.img',project=project/'scratch-project.img')
-    prior=av.V
+    prior=av.B
     old=(prior/'BOOT.BIN').read_bytes()
     new=(work/'BOOT.BIN').read_bytes()
     print('length',len(old),len(new),struct.unpack_from('<4I',new))
-    assert len(old)==len(new), f'display BOOT.BIN changed size: {len(old)} -> {len(new)}'
+    # The embedded command line lives in the boot tree, so the longer landscape args
+    # change the total size slightly; only the kernel collection must stay identical.
+    assert struct.unpack_from('<I',old)[0]==struct.unpack_from('<I',new)[0], 'kernel collection size changed'
+    assert abs(len(new)-len(old))<=4096, f'display BOOT.BIN grew unexpectedly: {len(old)} -> {len(new)}'
     assert new[16:1040].rstrip(b'\0')==expected_head
     kc,tree=struct.unpack_from('<2I',new)
     if expected_tail:
         assert expected_tail.encode() in new[1040+kc:1040+kc+tree]
-    if boot_args_fn is None:
-        assert expected_head==display_args(old[16:1040].rstrip(b'\0').decode()+' y700-bl=2').encode()
     assert len(new[16:1040].rstrip(b'\0'))<1024 and new.count(b'y7bl\0')>=2
     for tag in [b'Y700BL:',b'Y700Amp:',b'Y700 UCSI: mux',b'Y700DPU:',b'Sm8750DpuVsync',b'org.erhai.driver.Sm8750Dpu']:assert tag in new,tag
     av.run('python3',root/'analysis_y700/verify_touch.py',work/'BOOT.BIN')

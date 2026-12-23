@@ -36,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,11 +96,22 @@ def install_bundle(bundle: Path, build_dir: Path) -> None:
     target = gfx / "NativeAdrenoMetal.bundle"
     backup = gfx / "NativeAdrenoMetal.bundle.metal2vulkan"
     if target.exists():
-        if backup.exists():
-            shutil.rmtree(backup)
-        target.rename(backup)
-        print(f"==> Kept previous metal2vulkan bundle as {backup}")
-    shutil.copytree(bundle, target, symlinks=True)
+        installed_binary = target / "Contents/MacOS/NativeAdrenoMetal"
+        already = (installed_binary.is_file()
+                   and sha256_file(installed_binary) == sha256_file(bundle / "Contents/MacOS/NativeAdrenoMetal")
+                   and not [p for p in (target / "Contents/MacOS").iterdir()
+                            if "vulkan" in p.name.lower() or "turnip" in p.name.lower()])
+        if not already:
+            if backup.exists():
+                # Keep every previous copy (no recursive delete): stamp the old backup aside.
+                backup.rename(backup.with_name(f"{backup.name}.{int(time.time())}"))
+            target.rename(backup)
+            print(f"==> Kept previous bundle as {backup}")
+            shutil.copytree(bundle, target, symlinks=True)
+        else:
+            print(f"==> NativeMetal bundle already installed at {target}")
+    else:
+        shutil.copytree(bundle, target, symlinks=True)
     print(f"==> Installed NativeMetal bundle into {target}")
 
 
@@ -130,11 +142,26 @@ def write_stamps(build_dir: Path) -> None:
         sys.path.insert(0, str(REPO / "image"))
         import root_inputs
         desk_mod = runpy.run_path(str(REPO / "tools/build-support/desktop.py"))
-        if (build_dir / "desktop/desktop.toml").is_file():
-            dig = desk_mod["_recipe_volume_digests"](build_dir / "desktop/desktop.toml")
-            (build_dir / "desktop/data-recipe.sha256").write_text(dig["Data"])
-            root_inputs.record(vol_dir, root_inputs.identity(False))
-            print("==> Preserved existing apfsck-verified disk.img")
+        # Recompute the recipe in a scratch directory so the existing Data volume digest is kept,
+        # then park the old identity tree aside (rename, not delete) so the desktop build starts
+        # from a clean identity directory without a bulk recursive delete.
+        with tempfile.TemporaryDirectory(prefix="y700-desktop-recipe-") as tmp:
+            scratch = Path(tmp)
+            profile = desk_mod["desktop_recipe"](build_dir, None, scratch)
+            dig = desk_mod["_recipe_volume_digests"](profile)
+        stamp = build_dir / "desktop/data-recipe.sha256"
+        old = stamp.read_text().strip() if stamp.is_file() else ""
+        if old and old != dig["Data"]:
+            print(f"WARNING: Data volume recipe changed ({old[:12]} -> {dig['Data'][:12]}); "
+                  "disk.img will be rebuilt")
+        else:
+            print("==> Preserved existing apfsck-verified disk.img (Data recipe unchanged)")
+        identity = build_dir / "desktop/identity"
+        if identity.exists():
+            parked = build_dir / "desktop" / f"identity.prev-{int(time.time())}"
+            identity.rename(parked)
+            print(f"==> Parked previous identity tree at {parked}")
+        root_inputs.record(vol_dir, root_inputs.identity(False))
 
 
 def disk_size_mib() -> int:
