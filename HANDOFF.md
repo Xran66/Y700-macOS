@@ -1157,3 +1157,46 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
   用现有刷机流程替换 `/System/Library/Extensions/NativeAdrenoMetal.bundle` → 看 recovery 是否消失。
 - 备注：`native-metal/patches/mesa-a830` 的 sticky 缓存 key 是 `hashFiles('…mesa-a830/*.patch')`，加了 0005 自动失效重建。
 - 这轮有**实际代码变更**（0005 补丁 + workflow 修复），与之前 6 组只改 env 的实验不同。
+## 25. 2026-12-25 04:46–05:15：**在 VM 上把带 0005 修复的 NativeAdrenoMetal.bundle 编出来了**；刷机路径分析
+
+### 25.1 产物
+
+- `~/y700-work/r10-dist/NativeAdrenoMetal.bundle`（VM），`Contents/MacOS/NativeAdrenoMetal`
+  19,045,984 B、sha256 **`8884daa1f703e7dff93beb6dd28fb1ac159b8d7cce55e2d23907034a668b8190`**、arm64e、codesign 验证通过；
+  `Resources/gpu-build.json` 的 `metal_source_sha256` = `d68e70b00196f358efeeb3eba2d6a1b68ce3465d7b4a53f21fb3889d85ca5565`。
+  旧设备 bundle sha 是 `9bda1a9e…`（19,857,440 B）。
+- **怎么编出来的**（x86_64 macOS VM，无 CI）：`build_mesa_macos.py` 的 arm64e 交叉编译需要手写 cross-file；
+  Python 3.13 + meson 1.13.1 + ninja + mako/pyyaml/packaging；meson 需要名为 `python` 的程序（pybin 软链）；
+  bison 2.3 太老（%code 报错）→ 从 GNU 源码编 bison 3.8.2（conda 的 3.8.2 osx-64 在这台 macOS 26 segfault）；
+  build.ninja 里 `/usr/bin/bison`→新建 3.8.2 路径、去 `-Werror -Wcounterexamples`；Mesa 427/427 目标过，11 个 .a；
+  `rustup` 装 nightly + rust-src（`-Zbuild-std`），再 `build_bundle_macos.py --mesa-src …/r10-mesa-src --mesa-build …/r10-mesa-build/build
+  --work …/r10-bundle-work --output …/r10-dist --rust-toolchain nightly --sdk … --jobs 6` → PASS。
+- 脚本（VM `~/y700-work/`）：`r10-meson-setup3.sh`、`r10-arm64e-cross.txt`、`r10-patch-ninja-bison.py`、`r10-bison-src.sh`、
+  `r10-install-rust.sh`、`r10-run-bundle.sh`（主机 `.work/` 有副本）。**重新编一遍**：直接 `bash r10-run-bundle.sh`。
+
+### 25.2 怎么把它装到设备：三条路
+
+- **设备 /System/Library/Extensions 是只读**（bindfs，来自 project 卷）；`/System/Volumes/Data/private/var/db/project-image`
+  也是 **只读**（`touch` → Read-only file system）→ **不能直接替换文件**。
+- bundle 在 BOOT.BIN 的 **seed 段**：BOOT.BIN=`16B hdr + 1024B cmdline + [u32 kc][u32 tree][u32 seed][u32 trust]`
+  （diag300: kc 114442240 / tree 74900 / seed 28600688 / trust 452108）。seed = 2 个 `DBRDISK1`（`packed_ramdisk.py`）：
+  - #0: logical 69,790,072,832 B / 0 extents（Data seed，纯零）；
+  - #1: logical 75,497,472 B (72 MiB) / 147 extents → 解出来是 **Project APFS 卷**（NXSB，sha 前缀 1ceea920…）。
+    `wsl-r10-unpack-project.py` 已能从当前 BOOT.BIN 解出 `/tmp/project.img`。WSL 没有 APFS 驱动（mount: unknown filesystem type 'apfs'）。
+- **路线 A（可行但工作量大）**：重建 Project 卷（`build_volumes.py Project --recipe …` 会 `mkapfs` 新卷 + tar overlay
+  + `apfsck`，还需要 `apfs-tools` 的 apfsprogs 构建和 `prebuilt-host-tools`、inputs）。现在这些 **都被清掉了**
+  （`/root/y700-build/desktop` 不存在、`desktop/volumes` 只剩 inventory.json、无 prebuilt-host-tools、无 desktop.toml）。
+  需要重做 `build_y700_macos.py` 的 inputs / prebuilt 水化（`inputs/` 也不在仓库工作区里）→ 成本高。
+- **路线 B（推荐，省力）**：**只替换 Project 卷里那一个 bundle 二进制**。在设备或 macOS 上挂载 `/tmp/project.img`
+  （macOS APFS 可读；用 `hdiutil attach -nomount` 或 `diskutil`），把 `…/System/Library/Extensions/NativeAdrenoMetal.bundle` 换成
+  新 bundle，重新 `packed_ramdisk.pack` 回 DBRDISK → 换回 BOOT.BIN seed 段 → 更新 seed 长度头 →
+  重做 ESP（`wsl-r2-make-esp*.sh` 的模板改一下源 BOOT.BIN）→ 刷 sda17 读回校验 → 重启。
+- **路线 C（最简，未验证）**：看看 Project 卷是不是可原地改（APFS 不是压缩的？是 147 个 extents 的 DBRDISK 压缩镜像；
+  只有全部改写再 pack 才一致）。
+- 注意 diag300 的 BOOT.BIN 是「改 kc 字段 + append bootarg」造出来的（`.work/wsl-r2-build-diag300.py`）。
+  做新 bundle 的 BOOT.BIN 时要在 **当前 diag300 的 seed 段**上换（保留 kc=replay60 108 条目、cmdline hang=300000），
+  或者直接基于 `BOOT_BIN.orig` 重走 §11.2 的链路。
+- 设备现在（05:15）：recoveries 25，diag300（hang-ms=300000），mediaanalysisd pid 5794 附近（有轮询），
+  env 仍有 LOG_ALL_SUBMITS/DIAG_LOG/DUMP_CS_DIR/DIAG_MAX_KB/NM_V2_DISABLE_INLINE_COMMIT。
+- **重要**：CI 的 `native-metal-bundle` 这次被 **cancelled**（排队 15 分钟没有 xcode-27 runner）；
+  因此 VM 本地编出的 bundle 是唯一产物。仓库里的改动（0005 patch + workflow 的 python3 软链）已推（`4678196`）。
