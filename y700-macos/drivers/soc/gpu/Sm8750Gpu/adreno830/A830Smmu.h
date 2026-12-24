@@ -70,7 +70,10 @@ enum : unsigned {A830SmmuFaultRing=32};
  * nothing in a log counts CB2's faults, so whether it has harmless ones is unknown and they must not use up the lines): the pf counts of the meter line
  * cannot tell a high address word lost from a mapping past its window or a page never mapped, FAR does, and without it a fault past 4 GiB would take
  * another boot. "gpu fault cb<n> far 0x<far> fsr 0x<fsr> syn 0x<fsynr0> 0x<fsynr1> sid 0x<sid>", at most 90 characters. */
-enum : unsigned {A830SmmuFaultLines=8,A830SmmuFaultLineBytes=92};
+/* 2026-12-24: 64 instead of 8 so that the pages outside every client window (the unattributable faults this boot is read for) keep
+ * getting their detail lines after the in-window ones of login have spent the first eight; native_adreno_note_fault_detail charges
+ * no lines to a fault inside a window. */
+enum : unsigned {A830SmmuFaultLines=64,A830SmmuFaultLineBytes=92};
 static inline void A830SmmuFaultLine(char *line,const A830SmmuFault &fault)
 {
     unsigned at=0;

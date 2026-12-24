@@ -79,6 +79,9 @@ struct NativeAdrenoFaultDetail {
     uint32_t index,lines,completed,issued;
     bool ibs;
     uint32_t rptr;
+    uint32_t uche,fsr,fsynr0,fsynr1;   /* UCHE_CLIENT_PF[6:0] and the SMMU FSR/FSYNR at the fault */
+    uint64_t texbase,cstexbase;        /* SP_PS/SP_CS_TEXMEMOBJ_BASE at the fault: the descriptor table in use */
+    uint32_t texsize,cstexsize;        /* SP_PS/SP_CS_TSIZE [7:0] */
     uint64_t ib1[2],ib2[2];
     uint32_t ib1_rem[2],ib2_rem[2];
 };

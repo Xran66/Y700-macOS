@@ -954,6 +954,7 @@ void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
 {
     NativeAdrenoFaultDetail d{};
     d.far=fault.far;d.index=index;d.lines=A830SmmuFaultLines;
+    d.fsr=fault.fsr;d.fsynr0=fault.fsynr0;d.fsynr1=fault.fsynr1;
     d.completed=g830.fence.completed();d.issued=g830.ring.lastSubmitted();
     A830PowerState *power=adreno830_power_state();
     if(power && power->accessBegin(true)) {
@@ -964,6 +965,13 @@ void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
         }
         uint32_t rptr=0;
         if(readDword(A8XX_CP_RB_RPTR,&rptr))d.rptr=rptr;
+        uint32_t uche=0;
+        if(readDword(A8XX_UCHE_CLIENT_PF,&uche))d.uche=uche&0x7Fu;
+        uint32_t tlo=0,thi=0,tsz=0,clo=0,chi=0,csz=0;
+        if(readDword(0xA9E4u,&tlo) && readDword(0xA9E5u,&thi))d.texbase=uint64_t(thi)<<32|tlo;
+        if(readDword(0xA9A7u,&tsz))d.texsize=tsz&0xFFu;
+        if(readDword(0xA9E6u,&clo) && readDword(0xA9E7u,&chi))d.cstexbase=uint64_t(chi)<<32|clo;
+        if(readDword(0xA9BAu,&csz))d.cstexsize=csz&0xFFu;
         power->accessEnd(true);
         d.ibs=true;
     }

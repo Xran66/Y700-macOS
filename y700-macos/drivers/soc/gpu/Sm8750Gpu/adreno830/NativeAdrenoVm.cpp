@@ -915,6 +915,31 @@ static IOReturn peekMapped(const NativeAdrenoMemory *memory,size_t offset,uint32
     for(size_t k=0;k<count && offset+4*k+4<=memory->bytes();++k)out[k]=static_cast<const volatile uint32_t *>(memory->mapping())[offset/4+k];
     return kIOReturnSuccess;
 }
+#ifdef ADRENO830_MACOS
+extern "C" uint64_t ml_phys_read_data(uint64_t paddr,int psz);
+/* A BO mapped without a kernel mapping (unmapped-vm, the common user BO): the fault detail's peek reads its dwords through the
+ * physical spans instead, so an IB tail is readable whatever the mapping mode is. */
+static IOReturn peekPhysical(const NativeAdrenoMemory *memory,size_t offset,uint32_t *out,size_t count)
+{
+    const NativeAdrenoPhysicalSpan *spans=memory->spans();
+    const size_t spanCount=memory->spanCount();
+    if(!spans || !spanCount)return kIOReturnBadArgument;
+    for(size_t k=0;k<count;++k) {
+        const size_t at=offset+4*k;
+        if(at+4>memory->bytes())break;
+        bool hit=false;
+        for(size_t s=0;s<spanCount;++s) {
+            if(at>=spans[s].offset && at-spans[s].offset+4<=spans[s].bytes) {
+                out[k]=static_cast<uint32_t>(ml_phys_read_data(spans[s].physical+(at-spans[s].offset),4));
+                hit=true;
+                break;
+            }
+        }
+        if(!hit)return kIOReturnBadArgument;
+    }
+    return kIOReturnSuccess;
+}
+#endif
 IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) const
 {
     if(!out || !attached_)return kIOReturnBadArgument;
@@ -923,8 +948,13 @@ IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) con
     for(size_t k=0;k<count;++k)out[k]=0;
     for(size_t i=0;i<high_;++i) {
         const Mapping &m=mappings_[i];
-        if(!m.memory || !m.memory->mapping() || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
-        return peekMapped(m.memory,(size_t)(iova-m.iova),out,count);
+        if(!m.memory || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+        if(m.memory->mapping())return peekMapped(m.memory,(size_t)(iova-m.iova),out,count);
+#ifdef ADRENO830_MACOS
+        return peekPhysical(m.memory,(size_t)(iova-m.iova),out,count);
+#else
+        continue;
+#endif
     }
     return kIOReturnBadArgument;
 }

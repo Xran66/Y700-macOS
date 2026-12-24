@@ -2391,8 +2391,9 @@ extern "C" void native_adreno_note_hang_snapshot(const A830HangSnapshot *s)
     snprintf(line,sizeof line,"hang snapshot 2/3: RPTR %u WPTR %u, BR IB1 %#llx+%u IB2 %#llx+%u, RL error %08x %08x",s->cpRptr,s->cpWptr,
         (unsigned long long)s->ib1Base,s->ib1Rem,(unsigned long long)s->ib2Base,s->ib2Rem,s->cpRlError[0],s->cpRlError[1]);
     boot_progress_gpu_event(line);
-    snprintf(line,sizeof line,"hang snapshot 3/3: BR hw %08x int %08x pipe %08x prot %08x, BV hw %08x int %08x, GPU bank FSR %08x FAR %#llx"
-        " UCHE client %u",s->pipeHwFault[0],s->pipeIntStatus[0],s->pipeStatus[0],s->pipeProtect[0],s->pipeHwFault[1],s->pipeIntStatus[1],
+    /* The board ring keeps 155 characters of the text ("gpu " + text); the short field names are what fits with UCHE client %u. */
+    snprintf(line,sizeof line,"hang snapshot 3/3: BRhw %08x int %08x pipe %08x prot %08x BVhw %08x int %08x FSR %08x FAR %#llx UCHE %u",
+        s->pipeHwFault[0],s->pipeIntStatus[0],s->pipeStatus[0],s->pipeProtect[0],s->pipeHwFault[1],s->pipeIntStatus[1],
         s->smmuFsr[0],(unsigned long long)s->smmuFar[0],s->ucheClientPf);
     boot_progress_gpu_event(line);
     /* 2026-11-21 (WS-CRASH-WALLPAPER.md): whose windows the IB1, IB2 and FAR are in, and who holds a window now ("-": a window nobody
@@ -2435,13 +2436,15 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
     const uint64_t at[2]={far,low};
     for(unsigned i=0;i<2;++i)if(at[i])(void)g.vm->locate(at[i],&over[i],&below[i]);
     const uint64_t next=g.vm->nextHandle();
-    /* [pipe][IB1, IB2]: the read position and the dword index of FAR's page (far) and FAR - 4 GiB's (low); -1 none, -2 not read. */
-    struct Scan {uint64_t pos;int far,low;};
+    /* [pipe][IB1, IB2]: the read position and the dword index of FAR's page (far) and FAR - 4 GiB's (low); -1 none, -2 not read.
+     * The window scanned is the 32 dwords ENDING at the read position (the old read started at it, which is the end of the IB or
+     * beyond its mapping, so every scan printed "?"); hi/lo hold a dword equal to FAR's high/low 32 bits (-1 none, -2 not read). */
+    struct Scan {uint64_t pos;int far,low,hi,lo32;};
     Scan scan[2][2]{};
     for(unsigned pipe=0;d->ibs && pipe<2;++pipe)
         for(unsigned ib=0;ib<2;++ib) {
             Scan &s=scan[pipe][ib];
-            s.far=s.low=-2;
+            s.far=s.low=s.hi=s.lo32=-2;
             const uint64_t base=ib?d->ib2[pipe]:d->ib1[pipe];
             const uint32_t left=ib?d->ib2_rem[pipe]:d->ib1_rem[pipe];
             if(!base)continue;
@@ -2449,19 +2452,125 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
             uint64_t start=0;uint32_t size=0;
             if(!ib && g.ring->ibHolding(d->rptr,base,&start,&size)==kIOReturnSuccess && start==base && left<=size)
                 s.pos=base+4ull*(size-left);
+            uint64_t rd=s.pos>=base+128ull?(s.pos-128ull)&~UINT64_C(3):base;
+            if(rd<base)rd=base;
             uint32_t words[32];
-            if(g.vm->peekWords(s.pos&~UINT64_C(3),words,32)!=kIOReturnSuccess)continue;
-            s.far=s.low=-1;
+            if(g.vm->peekWords(rd,words,32)!=kIOReturnSuccess) {
+                rd=base;
+                if(g.vm->peekWords(rd,words,32)!=kIOReturnSuccess)continue;
+            }
+            s.pos=rd;
+            s.far=s.low=s.hi=s.lo32=-1;
+            const uint32_t hiw=uint32_t(far>>32),loww=uint32_t(far);
             for(int k=0;k+1<32;++k) {
                 const uint64_t q=(uint64_t(words[k+1])<<32|words[k])&~UINT64_C(0xfff);
                 if(s.far<0 && q==(far&~UINT64_C(0xfff)))s.far=k;
-                if(s.low<0 && low && q==(low&~UINT64_C(0xfff)))s.low=k;
+                if(s.low<0 && (far>>32) && q==((far-(UINT64_C(1)<<32))&~UINT64_C(0xfff)))s.low=k;
+            }
+            for(int k=0;k<32;++k) {
+                if(s.hi<0 && words[k]==hiw)s.hi=k;
+                if(s.lo32<0 && words[k]==loww)s.lo32=k;
             }
         }
     const NativeAdrenoClientWindow *windows=g.published?g.windows:nullptr;
+    /* A fault inside a client's window is charged to it by its page-fault line already; these detail lines are for the addresses
+     * outside every window, so an attributed fault does not spend this boot's line budget (A830SmmuFaultLines). */
+    if(NativeAdrenoClientSlotAt(windows,far)<NativeAdrenoMaxClients)return;
     static const char *const kinds[]={"none","own","pool","imp","scan"};
-    enum : unsigned {Lines=5};
+    enum : unsigned {Lines=22};
     char lines[Lines][NativeAdrenoMapLineBytes]={};
+    /* Whole-buffer scan for the FAR number, outside the 32-dword window: q is a dword where a qword packs FAR (a BASE_LO/HI pair:
+     * bits 5:0 of the low dword are zero and bits above 48 of the high dword are TYPE/DEPTH, so those are masked), hi/lo are dwords
+     * equal to FAR's halves. IB1 is scanned over the ring's INDIRECT_BUFFER size, IB2 over 8192 dwords from its base (descriptors
+     * and the operand words live there); read = dwords read, err = a read error ended the loop early. */
+    struct IbHit {int q,hi,lo;int32_t read,err;};
+    IbHit hit2[2][2];
+    for(unsigned p=0;p<2;++p)for(unsigned ib=0;ib<2;++ib)hit2[p][ib]={-2,-2,-2,0,0};
+    for(unsigned pipe=0;d->ibs && pipe<2;++pipe)
+        for(unsigned ib=0;ib<2;++ib) {
+            IbHit &h=hit2[pipe][ib];
+            const uint64_t base=ib?d->ib2[pipe]:d->ib1[pipe];
+            if(!base)continue;
+            uint32_t size=0;
+            if(!ib) {
+                uint64_t start=0;
+                if(g.ring->ibHolding(d->rptr,base,&start,&size)!=kIOReturnSuccess || start!=base)size=2048u;
+            } else size=8192u;
+            if(size>8192u)size=8192u;
+            h.q=h.hi=h.lo=-1;
+            uint32_t chunk[64];
+            for(uint32_t done=0;done<size;) {
+                const uint32_t cnt=size-done<64u?size-done:64u;
+                if(g.vm->peekWords(base+4ull*done,chunk,cnt)!=kIOReturnSuccess) {h.err=1;break;}
+                for(uint32_t k=0;k<cnt;++k) {
+                    const uint32_t idx=done+k;
+                    if(h.hi<0 && chunk[k]==uint32_t(far>>32))h.hi=int(idx);
+                    if(h.lo<0 && chunk[k]==uint32_t(far))h.lo=int(idx);
+                    if(h.q<0 && k+1<cnt) {
+                        const uint64_t q=(uint64_t(chunk[k+1])<<32|chunk[k])&UINT64_C(0x1FFFFFFFFFFC0);
+                        if(q==far)h.q=int(idx);
+                    }
+                }
+                done+=cnt;
+                h.read=int32_t(done);
+            }
+        }
+    /* Descriptor search: the descriptor that faults may live in a descriptor pool BO the command stream points at (SDS
+     * groups, LOAD_STATE6 indirect operands). Every 64B-aligned qword in IB1 (4096 dwords) and IB2 (4096 dwords) that is a
+     * plausible VA below the input range is tried as a descriptor address; the first 10 dwords are peeked and compared:
+     * kind 1 = BASE_LO/BASE_HI pair (w0,w1) packs FAR, 2 = FLAG/BASE_U pair (w4,w5), 3 = BASE_V pair (w8,w9), 4 = buffer
+     * descriptor (INSTANCE_DESC_BASE_LO/HI). A hit names the pool VA and the descriptor's words. */
+    uint64_t descVa[2]={0,0};
+    uint32_t descW[2][10]{};
+    unsigned descKind[2]={0,0};
+    if(d->ibs) for(unsigned pipe=0;pipe<2;++pipe) {
+        const uint64_t farAl=far&~UINT64_C(0x3f);
+        uint64_t checked[128];unsigned nChecked=0;
+        const uint64_t bufs[2]={d->ib1[pipe],d->ib2[pipe]};
+        uint32_t szs[2]={0,0};
+        if(bufs[0]) {
+            uint64_t st=0;uint32_t sz=0;
+            if(g.ring->ibHolding(d->rptr,bufs[0],&st,&sz)!=kIOReturnSuccess || st!=bufs[0]) sz=1024u;
+            szs[0]=sz>4096u?4096u:sz;
+        }
+        if(bufs[1])szs[1]=4096u;
+        for(unsigned bi=0;bi<2 && !descKind[pipe];++bi) {
+            if(!bufs[bi] || !szs[bi])continue;
+            uint32_t chunk[64];
+            for(uint32_t done=0;done<szs[bi] && !descKind[pipe];) {
+                const uint32_t cnt=szs[bi]-done<64u?szs[bi]-done:64u;
+                if(g.vm->peekWords(bufs[bi]+4ull*done,chunk,cnt)!=kIOReturnSuccess)break;
+                for(uint32_t k=0;k+1<cnt && !descKind[pipe];++k) {
+                    const uint64_t v=uint64_t(chunk[k+1])<<32|chunk[k];
+                    if(v==0ULL || v>=(1ULL<<39) || (v&0x3fULL)!=0ULL)continue;
+                    bool seen=false;
+                    for(unsigned q=0;q<nChecked;++q)if(checked[q]==v) {seen=true;break;}
+                    if(seen)continue;
+                    if(nChecked>=128u) {k=cnt;break;}
+                    checked[nChecked++]=v;
+                    uint32_t w[16];
+                    if(g.vm->peekWords(v,w,16)!=kIOReturnSuccess)continue;
+                    /* kind 1..15: the descriptor's dword pair (kind-1, kind) packs FAR as BASE_LO/HI (kind 1 = aligned
+                     * read, larger = the hardware saw the descriptor that many dwords late); kind 20..34: an
+                     * INSTANCE_DESC (buffer) pair. */
+                    unsigned kind=0;
+                    for(unsigned i=0;i<15 && !kind;++i) {
+                        const uint64_t bt=(uint64_t(w[i]&0xffffffc0u))|(uint64_t(w[i+1]&0x1ffffu)<<32);
+                        if(bt==farAl)kind=i+1;
+                        else {
+                            const uint64_t bb=uint64_t(w[i])|(uint64_t(w[i+1]&0x1ffffu)<<32);
+                            if(bb==far)kind=20u+i;
+                        }
+                    }
+                    if(kind) {
+                        descKind[pipe]=kind;descVa[pipe]=v;
+                        for(unsigned j=0;j<10;++j)descW[pipe][j]=w[j];
+                    }
+                }
+                done+=cnt;
+            }
+        }
+    }
     const bool locked=IOLockTryLock(g.lock);
     {
         /* "<slot>:<name>" of a window (its holder now), "<slot>:-" for a window nobody holds, "none" outside every window. */
@@ -2520,9 +2629,97 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
             snprintf(lines[4],sizeof lines[4],"fault detail %u/%u: words FAR/FAR-4G: BR IB1 @%#llx %s/%s IB2 @%#llx %s/%s; BV IB1 @%#llx %s/%s "
                 "IB2 @%#llx %s/%s",n,of,u64(scan[0][0].pos),h[0][0][0],h[0][0][1],u64(scan[0][1].pos),h[0][1][0],h[0][1][1],
                 u64(scan[1][0].pos),h[1][0][0],h[1][0][1],u64(scan[1][1].pos),h[1][1][0],h[1][1][1]);
+            const auto dw=[](char *out,size_t size,const Scan &s) {
+                snprintf(out,size,"%d/%d",s.hi<0?0:s.hi+1,s.lo32<0?0:s.lo32+1);
+            };
+            char dws[2][2][12];
+            for(unsigned pp=0;pp<2;++pp)for(unsigned ii=0;ii<2;++ii)dw(dws[pp][ii],sizeof dws[pp][ii],scan[pp][ii]);
+            snprintf(lines[9],sizeof lines[9],"fault detail %u/%u: hi/lo dwords: BR IB1 %s IB2 %s; BV IB1 %s IB2 %s",n,of,
+                dws[0][0],dws[0][1],dws[1][0],dws[1][1]);
+            static const char *const ibname[2][2]={{"BR IB1","BR IB2"},{"BV IB1","BV IB2"}};
+            for(unsigned pipe=0;pipe<2;++pipe)for(unsigned ib=0;ib<2;++ib) {
+                const IbHit &h=hit2[pipe][ib];
+                snprintf(lines[10+pipe*2+ib],sizeof lines[10+pipe*2+ib],"fault detail %u/%u: scan %s %d dw%s q %d hi %d lo %d",
+                    n,of,ibname[pipe][ib],h.read,h.err?" (read err)":"",h.q,h.hi,h.lo);
+            }
+            /* Raw dwords: the last 10 of the 32-dword window (packet tails), then 10 around a q hit. */
+            const auto dump10=[&](char *out,size_t osz,const char *tag,uint64_t addr) {
+                uint32_t w[10];
+                if(!addr || g.vm->peekWords(addr,w,10)!=kIOReturnSuccess)return;
+                int u=snprintf(out,osz,"fault detail %u/%u: %s @%#llx:",n,of,tag,u64(addr));
+                for(unsigned k=0;k<10;++k) if(u>0 && size_t(u)<osz)
+                    u+=snprintf(out+u,osz-size_t(u)," %08x",w[k]);
+            };
+            dump10(lines[14],sizeof lines[14],"BR IB1 tail",scan[0][0].pos+4ull*22);
+            dump10(lines[15],sizeof lines[15],"BV IB1 tail",scan[1][0].pos+4ull*22);
+            for(unsigned pipe=0;pipe<2;++pipe) {
+                const unsigned ib=hit2[pipe][0].q>=0?0u:(hit2[pipe][1].q>=0?1u:2u);
+                if(ib>=2u)continue;
+                const uint64_t base=ib?d->ib2[pipe]:d->ib1[pipe];
+                const int idx=hit2[pipe][ib].q;
+                const uint64_t at2=base+4ull*(idx>=2?uint32_t(idx-2):0u);
+                dump10(lines[16+pipe],sizeof lines[16+pipe],pipe?"BV q-hit":"BR q-hit",at2);
+            }
+            for(unsigned pipe=0;pipe<2;++pipe) {
+                if(descKind[pipe]) {
+                    snprintf(lines[18+pipe*2],sizeof lines[18+pipe*2],"fault detail %u/%u: %s desc kind %u @%#llx",n,of,
+                        pipe?"BV":"BR",descKind[pipe],u64(descVa[pipe]));
+                    int u=snprintf(lines[19+pipe*2],sizeof lines[19+pipe*2],"fault detail %u/%u: %s desc words:",n,of,
+                        pipe?"BV":"BR");
+                    for(unsigned k=0;k<10;++k) if(u>0 && size_t(u)<sizeof lines[19+pipe*2])
+                        u+=snprintf(lines[19+pipe*2]+u,sizeof lines[19+pipe*2]-size_t(u)," %08x",descW[pipe][k]);
+                } else snprintf(lines[18+pipe*2],sizeof lines[18+pipe*2],"fault detail %u/%u: %s desc none",n,of,pipe?"BV":"BR");
+            }
         }
+        /* A fault address outside every window that is a mapped address under a mask (39/40/48/32 bits): the high bits were stray
+         * (a lost or wrong word in a command stream or descriptor), and whose mapping it is names the BO that lost them. One
+         * summary line says which mask (if any) is a live mapping; each hit has a line of its own with the holder and the place. */
+        const uint64_t masks[4]={UINT64_C(0x7FFFFFFFFF),UINT64_C(0xFFFFFFFFFF),UINT64_C(0xFFFFFFFFFFFF),
+                                 UINT64_C(0xFFFFFFFF)};
+        static const char *const mask_names[4]={"39","40","48","32"};
+        unsigned li=6;
+        char masksum[48]="";
+        int mask_used=0;
+        for(unsigned mi=0;mi<4;++mi) {
+            const uint64_t mv=far&masks[mi];
+            NativeAdrenoVmPlace ov{},bl{};
+            const bool mapped=mv!=0 && mv!=far && g.vm->locate(mv,&ov,&bl)==kIOReturnSuccess && ov.handle!=0;
+            if(mask_used<40)mask_used+=snprintf(masksum+mask_used,sizeof masksum-size_t(mask_used),"%s%s:%d",mask_used?" ":"",
+                mask_names[mi],mapped?1:0);
+            if(!mapped || li>=9)continue;
+            const unsigned ms=NativeAdrenoClientSlotAt(windows,mv);
+            char who[24],o[64],b[64];
+            holder(who,sizeof who,ms);
+            place(o,sizeof o,ov,0);
+            place(b,sizeof b,bl,0);
+            snprintf(lines[li],sizeof lines[li],"fault detail %u/%u: F&%#llx %#llx %s over %s; below %s",n,of,u64(masks[mi]),u64(mv),
+                who,o,b);
+            ++li;
+        }
+        snprintf(lines[5],sizeof lines[5],"fault detail %u/%u: far masks mapped %s; uche %u fsr %#x syn1 %#x",n,of,masksum,
+            d->uche,d->fsr,d->fsynr1);
     }
     if(locked)IOLockUnlock(g.lock);
     for(unsigned i=0;i<Lines;++i)if(lines[i][0])boot_progress_gpu_event(lines[i]);
+    /* The first fault of the boot: the whole BR IB1 as raw dwords (14 per line, up to 1024 dwords) so the job that
+     * faulted can be decoded offline (packet headers, operands, state loads). */
+    if(d->ibs && d->index==1u) {
+        const uint64_t base=d->ib1[0];
+        uint64_t st=0;uint32_t sz=0;
+        if(base && g.ring->ibHolding(d->rptr,base,&st,&sz)==kIOReturnSuccess && st==base && sz) {
+            if(sz>1024u)sz=1024u;
+            uint32_t w[14];
+            for(uint32_t at=0;at<sz;) {
+                const uint32_t cnt=sz-at<14u?sz-at:14u;
+                if(g.vm->peekWords(base+4ull*at,w,cnt)!=kIOReturnSuccess)break;
+                char line[NativeAdrenoMapLineBytes];
+                int u=snprintf(line,sizeof line,"ib1 %u:",at);
+                for(unsigned k=0;k<cnt;++k)if(u>0 && size_t(u)<sizeof line)
+                    u+=snprintf(line+u,sizeof line-size_t(u)," %08x",w[k]);
+                if(line[0])boot_progress_gpu_event(line);
+                at+=cnt;
+            }
+        }
+    }
 }
 #endif

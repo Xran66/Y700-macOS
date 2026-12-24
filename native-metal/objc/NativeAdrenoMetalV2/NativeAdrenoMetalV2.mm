@@ -182,6 +182,18 @@ static inline BOOL nm_v2_chip_is_a830_gen1(void) {
     return nm_v2_chip_is_a830(nm_v2_desc_chip());
 }
 
+static void nm_v2_oslog_err(const char *fmt, ...);
+
+// Any descriptor base field (BASE_LO/HI is a 49-bit VA: bits 31:6 + bits 48:32) that packs a VA at
+// or above the 39-bit GPU input window (512 GiB) is a driver bug: the SMMU faults far outside every
+// client window and the watchdog sees no progress. Log the source before it reaches the GPU.
+static inline void nm_v2_check_desc_va(const char *who, uint64_t va, uint64_t aux) {
+    if (va != 0ULL && va >= (1ULL << 39)) {
+        nm_v2_oslog_err("VA-OOB %s va=%#llx aux=%#llx", who, (unsigned long long)va,
+                        (unsigned long long)aux);
+    }
+}
+
 static inline NmEmitStatus nm_v2_pack_null_texture_descriptor(uint32_t chipId, uint32_t outDwords[16]) {
     return nm_v2_chip_is_a830(chipId) ? nm_a830_pack_null_texture_descriptor(outDwords)
                                       : nm_a740_pack_null_texture_descriptor(outDwords);
@@ -189,18 +201,21 @@ static inline NmEmitStatus nm_v2_pack_null_texture_descriptor(uint32_t chipId, u
 
 static inline NmEmitStatus nm_v2_pack_ubo_descriptor(uint32_t chipId, uint64_t gpu_va,
                                                      uint64_t size_bytes, uint32_t outDwords[16]) {
+    nm_v2_check_desc_va("ubo", gpu_va, size_bytes);
     return nm_v2_chip_is_a830(chipId) ? nm_a830_pack_ubo_descriptor(gpu_va, size_bytes, outDwords)
                                       : nm_a740_pack_ubo_descriptor(gpu_va, size_bytes, outDwords);
 }
 
 static inline NmEmitStatus nm_v2_pack_buffer_descriptor(uint32_t chipId, uint64_t gpu_va,
                                                         uint64_t size_bytes, uint32_t outDwords[16]) {
+    nm_v2_check_desc_va("buf", gpu_va, size_bytes);
     return nm_v2_chip_is_a830(chipId) ? nm_a830_pack_buffer_descriptor(gpu_va, size_bytes, outDwords)
                                       : nm_a740_pack_buffer_descriptor(gpu_va, size_bytes, outDwords);
 }
 
 static inline NmEmitStatus nm_v2_pack_buffer_u8_descriptor(uint32_t chipId, uint64_t gpu_va,
                                                            uint64_t size_bytes, uint32_t outDwords[16]) {
+    nm_v2_check_desc_va("buff8", gpu_va, size_bytes);
     return nm_v2_chip_is_a830(chipId) ? nm_a830_pack_buffer_u8_descriptor(gpu_va, size_bytes, outDwords)
                                       : nm_a740_pack_buffer_u8_descriptor(gpu_va, size_bytes, outDwords);
 }
@@ -236,6 +251,20 @@ static inline NmEmitStatus nm_v2_pack_texture_descriptor_ex(uint32_t chipId,
                                                             const uint8_t swizzle_rgba[4],
                                                             float min_lod_clamp,
                                                             uint32_t outDwords[16]) {
+    if (params) {
+        const uint64_t va = params->gpu_va;
+        const uint64_t p1 = params->plane1_gpu_va;
+        const uint64_t fl = params->ubwc_flag_va;
+        if ((va != 0ULL && va >= (1ULL << 39)) || (p1 != 0ULL && p1 >= (1ULL << 39)) ||
+            (fl != 0ULL && fl >= (1ULL << 39))) {
+            nm_v2_oslog_err("VA-OOB tex va=%#llx p1=%#llx flag=%#llx fmt=%u type=%u %ux%u mips=%u lay=%u stride=%u",
+                            (unsigned long long)va, (unsigned long long)p1, (unsigned long long)fl,
+                            (unsigned)params->pixel_format, (unsigned)params->tex_type,
+                            (unsigned)params->width, (unsigned)params->height,
+                            (unsigned)params->mip_levels, (unsigned)params->layout,
+                            (unsigned)params->stride_bytes);
+        }
+    }
     if (!nm_v2_chip_is_a830(chipId)) {
         return nm_a740_pack_texture_descriptor_ex(params, swizzle_rgba, min_lod_clamp, outDwords);
     }
