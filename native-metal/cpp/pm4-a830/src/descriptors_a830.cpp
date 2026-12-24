@@ -78,6 +78,7 @@ bool map_tex_format(uint16_t fmt, enum a6xx_format &hw_fmt, enum a3xx_color_swap
         case NM_FMT_BGRA8_UNORM_SRGB:       hw_fmt = FMT6_8_8_8_8_UNORM; swap = WXYZ; srgb = true; return true;
         case NM_FMT_RGB10A2_UNORM:          hw_fmt = FMT6_10_10_10_2_UNORM; return true;
         case NM_FMT_BGR10A2_UNORM:          hw_fmt = FMT6_10_10_10_2_UNORM; swap = WXYZ; return true;
+        case NM_FMT_A1BGR5_UNORM:           hw_fmt = FMT6_5_5_5_1_UNORM; swap = XYZW; return true;
         case NM_FMT_RG11B10_FLOAT:          hw_fmt = FMT6_11_11_10_FLOAT; return true;
         case NM_FMT_RG32_UINT:              hw_fmt = FMT6_32_32_UINT; return true;
         case NM_FMT_RG32_SINT:              hw_fmt = FMT6_32_32_SINT; return true;
@@ -120,7 +121,8 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_RG8_SNORM:
         case NM_FMT_RG8_UINT:
         case NM_FMT_RG8_SINT:
-        case NM_FMT_DEPTH16_UNORM:          return 2u;
+        case NM_FMT_DEPTH16_UNORM:
+        case NM_FMT_A1BGR5_UNORM:            return 2u;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
         case NM_FMT_R32_FLOAT:
@@ -714,7 +716,6 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         if ((params->gpu_va & 0xFFFULL) != 0ULL) {
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
         }
-        const uint32_t cpp = tex_format_cpp(params->pixel_format);
         uint32_t bw = 0u, bh = 0u, pa = 256u, ha = 16u;
         if (ubwc5_block_dims(params->pixel_format, samples, bw, bh, pa, ha)) {
             pitchalign_shift = log2_exact_u32(pa);

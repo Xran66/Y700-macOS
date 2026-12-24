@@ -4,6 +4,9 @@
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
+#if NM_PM4_IS_A830
+#include "pm4_a830/descriptors_a830.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -537,6 +540,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             continue; // Unbound sparse color(i): leave descriptor zeroed (reads 0,0,0,0)
         }
         const auto &att = rp.colors[i];
+        uint32_t *dst = out_words.data() + i * NM_A740_BINDLESS_DESC_DWORDS;
         NmA740TextureDescParams tp{};
         if (gmem_plan) {
             const uint32_t cpp = gmem_plan->color_cpp[i];
@@ -582,7 +586,45 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                 }
             }
         }
-        uint32_t *dst = out_words.data() + i * NM_A740_BINDLESS_DESC_DWORDS;
+#if NM_PM4_IS_A830
+        /* Adreno 830 hardware decodes the A8XX TEX_MEMOBJ layout (BASE_LO in word 0 bits 31:6, BASE_HI in word 1
+         * bits 16:0), not the A740 layout the shared packer produces. Packing these [[color(n)]] framebuffer-fetch
+         * descriptors with the raw A740 words made A830 read the A740 word 0/1 (tile/fmt/swizzle, width/height) as
+         * a 49-bit base - an SMMU Format+Translation fault (e.g. 0x106004c006880) and a GPU hang. Reuse the
+         * validated A830 packer (same one the ObjC front-end uses for every other texture) with a direct field map. */
+        NmA830TextureDescParams ap{};
+        ap.gpu_va = gmem_plan ? static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]) : tp.gpu_va;
+        ap.plane1_gpu_va = tp.plane1_gpu_va;
+        ap.width = tp.width;
+        ap.height = tp.height;
+        ap.depth_or_layers = tp.depth_or_layers;
+        ap.stride_bytes = tp.stride_bytes;
+        ap.plane1_stride_bytes = tp.plane1_stride_bytes;
+        ap.array_pitch_bytes = tp.array_pitch_bytes;
+        ap.mip_levels = tp.mip_levels;
+        ap.sample_count = tp.sample_count;
+        ap.pixel_format = tp.pixel_format;
+        ap.layout = gmem_plan ? NM_LAYOUT_GMEM : tp.layout;
+        ap.tex_type = tp.tex_type;
+        ap.chroma_midpoint_x = tp.chroma_midpoint_x;
+        ap.chroma_midpoint_y = tp.chroma_midpoint_y;
+        ap.is_mutable = 0u;
+        ap.is_gmem_tile_read = gmem_plan ? 1u : 0u;
+        ap.explicit_ubwc = (tp.ubwc_flag_va != 0ULL) ? 1u : 0u;
+        ap.ubwc_flag_va = tp.ubwc_flag_va;
+        ap.ubwc_flag_pitch = tp.ubwc_flag_pitch;
+        ap.ubwc_flag_array_pitch = tp.ubwc_flag_array_pitch;
+        const NmEmitStatus pst = nm_a830_pack_texture_descriptor_ex(&ap, nullptr, 0.0f, dst);
+        if (pst != NM_EMIT_OK) {
+            g_pm4_last_tag = (i == 0u) ? "fb_pack_c0" : "fb_pack_c1";
+            return false;
+        }
+        if (gmem_plan) {
+            // Single-layer GMEM: match A740 path (clear DW7 array slice offset); packer already set
+            // TILE6_2, WZYX, raw gmem offset base, TYPE 2D / DEPTH 1, and A1BGR5 -> FMT6_5_5_5_1_UNORM.
+            dst[7] &= ~A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK;
+        }
+#else
         const NmEmitStatus pst = nm_a740_pack_texture_descriptor(&tp, dst);
         if (pst != NM_EMIT_OK) {
             g_pm4_last_tag = (i == 0u) ? "fb_pack_c0" : "fb_pack_c1";
@@ -599,6 +641,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             }
             dst[3] = 0u;
         }
+#endif
     }
     out_num_tex = num_tex;
     return true;
