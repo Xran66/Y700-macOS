@@ -990,3 +990,25 @@ AIR 控制流优化（§19/20）、以及“全进程一大轮 submit”（§15�
 剩下的可能：某条 shader（NN_unaligned / reduce_stitched / Conv2D / IdentityTranspose / LUTGEMV_xReduce 等）生成
 的 IR3/PM4 在 A830 上会活锁（loop 不收敛），或者是 descriptor/UBO 参数（constlen 绑定）越界导致 shader 无限循环。
 下一步建议把 nm-media.log 里卡死提交的每条 dispatch 的 shader_va 与 nm-cs/*.txt 关联，并结合 nm-cs/*.ir3 反汇编排查。
+## 21. 2026-12-25 03:48–04:00：CS_MAX_PER_CB=50 截断实验也卡（recovery 22）
+
+- 03:48 撤销三个 `NM_AIR_*`，设 **`NATIVE_METAL_CS_MAX_PER_CB=50`**（`NativeAdrenoMetalV2.mm:34419`，
+  一个 command buffer 的 `_diagDispatchCount` 到 50 后，后续 `dispatchThreadgroups` 直接 return 不入队）→
+  kickstart → **pid 5340**（ps eww 确认继承）。
+- 效果：**每个 submit 最多 50 dispatch**（日志确证 `submit #5…` 全是 `dispatches=50`，有的 34、2 等）。
+  序列不再是原来的 83/101/88/103/106/864/86/99/2，而是 50 一组的多连发（#5–#12 每笔 50 → #13=2 → #17–#24 …）。
+- 结果：**仍然卡死**。03:57 前后 `submit #82 rc=0 fence=6469 dispatches=50` 成功后，#83、#84、#85、#86
+  `rc=-2 / kIOReturnBusy`，#87–#89 是 0 dispatch、fence 仍 6469；
+  **recovery 22**（uptime 8152.88）`watchdog: no progress (detail 0x2bb00001944), fence 6468 of 6470 submitted,
+  RBBM 00ec1405/00000008`，`culprit slot 26 mediaanalysisd fence 6469; skipped 1; jobs in flight replayed: 1 (fences 6470-6470)`。
+- 卡死 submit #82 的 50 个 dispatch 组成：f16MatrixMultiplyNN_aligned×13、ndArrayIdentity×9、ndArrayLUT_dequantize×7、
+  reduce_stitched×6、ndArrayIdentityTranspose×6、ndArrayConvolution2D×5、reduce_multiple_passes_axes_add×4。
+  **新 VA**（0x3b3e40ff00 / 0x3b3e416100 / 0x3b3e418300 (instrlen 153, regs 27!) / 0x3b3e41d000 / 0x3b3e41ed00 / 0x3b3e41f600 …）：
+  是这一轮新编译/新缓存的 shader。
+- `NATIVE_METAL_CS_MAX_PER_CB` 只截断、不改 shader 代码；截断后仍卡，说明**不是“dispatch 太多/太长”**，
+  仍然指向“某条 shader 的代码（或它拿到的参数）让 A830 不返回”。
+- 注意：`CS_MAX_PER_CB=50` 期间 shader 的 VA 全是新的 0x3b3e…（原先 0x3b3c/0x3b3d），说明这轮又重新编译过 shader
+  （cache key 变了）。因此比较“同一 shader 在不同轮的不同 VA”时要注意。
+- 设备（04:00）：recoveries 22，diag300（hang-ms=300000），mediaanalysisd pid 5340，
+  env：LOG_ALL_SUBMITS=1、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、**NATIVE_METAL_CS_MAX_PER_CB=50**；
+  NM_AIR_*、CS_TILED、TPG_SPEC 已 unset。屏幕锁屏。
