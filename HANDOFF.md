@@ -471,3 +471,7 @@ after half a second.” fork 没有带上这项修复，于是每秒“杀 job �
    `ModuleNotFoundError: No module named 'mako'`（workflow 建了 `$RUNNER_TEMP/tools-venv`，但 ninja 的生成器
    用 `/opt/homebrew/bin/python3.15` 跑）。修 workflow/生成器 python 后可恢复 bundle CI。
 5. P1 的 `TARR_image_scale_bias` 未定位；与 P0 无关（本次未动）。
+
+已排除的捷径：`nvram boot-args=...` 不会影响 `kern.bootargs`（XNU 的 boot-args 由 DarwinBoot 的命令行 +
+设备树 `/chosen/erhai-boot-args` 合并，见 `boot/darwin/DarwinLoader.c:404-405` 与 `bsd/kern/kern_sysctl.c:2380`）；
+macOS 侧也没有 `sm8750-gpu-hang-ms` 的 sysctl，所以阈值实验必须先重编并刷写 kext 集合。
