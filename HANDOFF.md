@@ -1301,3 +1301,54 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
 - 可用镜像（`.work/backup/`）：`macos_esp_r11fix7.img` `2f86222a…`（当前）；5 补丁 `macos_esp_r10fix5.img` `ef3e6f77…`；
   0019-only `macos_esp_r10fix.img` `c0580457…`；原 diag300 `macos_esp_diag300.img` `57aff82c…`；replay60 `053e8a89…`。
 - 工作文件：`.work/r11-project-packed7.img`、`BOOT_BIN.r11fix7`、`r11-build-boot-fix7.py`、`r11-mesa-src-patched3.tar.gz`。
+## 28. 2026-12-25 06:53–07:20：反汇编卡死 shader（x86_64 host `ir3-disasm`）——没有循环，barrier 可用性正常
+
+### 28.1 工具：VM 上补编了 x86_64 的 Mesa 工具（之前只有 arm64e 的）
+
+- VM 里的 `r10-mesa-build` 是 arm64e（交叉）产物，`ir3_disasm` 在 x86_64 macOS 上 `bad CPU type`。
+- 用同一棵 7 补丁源码树在 VM 上做了**原生 x86_64** meson 构建：
+  `~/y700-work/r10-host-build`（`meson setup r10-host-build r10-mesa-src --wrap-mode=nodownload -Dbuildtype=release … -Dtools=freedreno …`）
+  → `src/freedreno/isa/ir3-disasm`（331,296 B，Mach-O x86_64）编成（141 targets，约 90 s）。
+  脚本 `.work/r12-host-disasm-build.sh`。
+- **用法**：`ir3-disasm -c 44050000 <file>`（文件是**位置参数**；`-x` 只收十六进制字面量）。
+- 把 `.work/r10-sh_418300.ir3`（19584 B）反汇编 → 2641 行 → `.work/r12-sh_418300.disasm.txt`（137,861 B）。
+  另把 3b3cc12f00（8320 B）也反汇编做对照（1089 行）。
+
+### 28.2 卡死 shader `0x3b3e418300`（ndArrayIdentityTranspose, instrlen=153, regs=27）的静态结构
+
+- **2448 条指令、128 条分支、0 条回边（backward branch）→ 没有循环**（所以 §23 的 loop-exit 0019 补丁理论对这个 shader 不成立）。
+- 128 条 `br`（多为 `br !pN, #lX` 前向），6 条 `(jp)br`，10 条 `brao`（部分 `(sy)(ss)brao !p0.y, !p0.x, #l…`）。
+- **8 条 `bar.g`**（workgroup barrier）：400, 706, 1004, 1277, 1591, 1871, 2167, 2433（最后一条紧接 `end`）。
+- 64 条 `stl.` + 64 条 `ldl.`（ir3 里 **shared memory** 访问，见 `ir3_compiler_nir.c` 的 emit_intrinsic_load/store_shared），
+  但元数据 `shared=0`。
+- **控制流检查**：
+  - 没有 branch 跨过任何 bar.g（`i < bar < target` 无）；
+  - 去掉任一条 bar 后，从入口都到不了 `end`（每条路径都经过所有 bar）；
+  - BFS 可达 2435/2448 条（剩下 13 条是 end 后 padding）。
+- **`shared=0` + bar.g 并非异常**：对照组 3b3cc12f00（instrlen 65，正常跑过的 IdentityTranspose）也有 16 stl + 16 ldl + 2 bar.g，
+  且 `shared=0`。→ 这些是将 shared 内存「当本地内存」用（alloc 于 lds/stack），未必需要 shared_size。
+  另外 `.txt` 里的 `flags=0x7f` 是 NativeMetal 自己的 `_reflectFlags`（cs tiled 位等），**不是** AIR 的 refl flags（别误读）。
+- 反汇编里没有 `kill`、没有第二个 `end`；末段有 8 个 `bar.g` 后 `end`。
+
+### 28.3 顺带读到的代码路径（备查）
+
+- `emit_intrinsic_barrier`：`exec_scope >= SCOPE_WORKGROUP` → `emit_control_barrier` → `so->has_barrier = true`。
+  `has_barrier` 在 ir3 里只有 2 处赋值（emit_control_barrier、TCS）。
+  NativeMetal：`_hasBarrier` 只影响 `maxTotalThreadsPerThreadgroup`（L23480）—— barrier shader 返回 `maxWaves*width`（≤1024）。
+- air-to-nir 的 shared 内存：`arg.address_space == 3` 且 `buffer_size>0` → `shared_base=info.shared_size` 并把 size 累加；
+  `buffer_size==0` → dynamic threadgroup（`dyn_shared_base`、`dyn_tg_base_lcs_`）。
+  `NM_AIR_REFL_USES_SHARED_MEM (1<<7)` 由 `v->shared_size>0 || res.meta.uses_shared_mem` 决定。
+  `NM_AIR_REFL_CS_HAS_BARRIER (1<<22)` 由 `v->has_barrier` 决定（ir3_pipeline.cpp:12722）。
+- 上游 y700 还有几条 12-24 的新提交（未取用）：`8621e4d7`（simdgroups 按行填）、`1fb2dee9`（simdgroups 32 线程：
+  含 0018 补丁 + 大量 driver/compiler 改动）、`c9008e26`（private memory 按变量顺序）、`133f2910`（private memory 指针）、
+  `40cb400e`（shared memory 缓存策略）。是下一步可看的候选。
+
+### 28.4 状态（07:20）
+
+- 设备：7 补丁 bundle，diag300 内核，**up 36 分钟 recoveries 6**（一直复现）；调试 env 已被重启清掉
+  （`NATIVE_METAL_DIAG_LOG` 等为空，`nm-media.log` 是旧 pid 5794 的残留，没在增长）。
+- 新工具/文件：VM `~/y700-work/r10-host-build/src/freedreno/isa/ir3-disasm`（x86_64），
+  `.work/r12-sh_418300.disasm.txt`、`.work/r12-sh_3b3cc12f00.disasm.txt`（VM 上）、`.work/r12-*.py`（barrier/CFG 分析脚本）。
+- 无新代码改动、无新 bundle；HANDOFF 之外远端 main 未变。
+- 下一步建议：换用上游 y700 的新 Mesa pin `41040220…` 整体重编（19 补丁全含 + 12-24 的 driver 修复），
+  或用 §28 的工具盯着「哪条 dispatch 的哪个 shader 的 CFG 才真正异常」继续（如 shader 的 `ub`/desc 参数）
