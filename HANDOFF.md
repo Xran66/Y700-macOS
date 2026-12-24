@@ -536,3 +536,23 @@ macOS 侧也没有 `sm8750-gpu-hang-ms` 的 sysctl，所以阈值实验必须先
 - 下一步：逐个 pitfall/patch 评估（高价值：背光息屏、旋转恢复、蓝牙键盘、TF 卡、传感器、触控、相机），
   先确认哪些能落到我们的 v0.14.0 + NativeMetal 线；合并时保留签名/许可证（BSD-2-Clause-Patent，
   作者 chenyuhao0628 and contributors，来源于 onepluspad-2pro-macos）。
+### 10.4 实测：原版 image32 加 `sm8750-gpu-hang-ms=60000` 可稳定（2026-12-24 22:57–23:04）
+
+设备回退到 `image32` 的原始 `BOOT.BIN`（sha256 `452bdbe6…`）后，把 `sm8750-gpu-hang-ms=60000`
+追加到 BOOT.BIN 的 1024 字节 cmdline（原 883 字节 → 908 字节，尾部补零），其余字节不动；新
+`BOOT.BIN` sha256 `28f8d972…`，ESP 镜像 `macos_esp_orig60.img` sha256 `56adc553…`（读回一致）。
+`kern.bootargs` 实测含 `sm8750-bt=1 sm8750-rotate=3 sm8750-gpu-hang-ms=60000`。这是**未重新编译**
+的原版内核（含全部 Y700 二进制补丁），所以蓝牙 H4 统计继续增长（`bt-path1 … completions 96 …`）、
+旋转参数与背光驱动都保留。
+
+- 22:56 启动；22:57:08–22:58:09 连续 7 个 10 s 采样 `recoveries=0`；22:58:19 变 **1**（detail
+  `0x17d000006c1`，fence watchdog 的 busy 超时），之后 22:58:29–23:03:49 **连续 34 个 10 s 采样保持 1**，
+  23:04:35 仍为 1（uptime 9 分钟，`jobs_replayed 1 jobs_failed 2 reports 1 watchdog 1`）。
+- 这说明：仅提高 `busy_ms` 超时（不改代码）就能把原先每秒一次的攻击性恢复降到每 10 分钟一次以内；
+  mediaanalysisd 的 `MPSGraphInference` dispatch 合法地超过 10 s（`sm8750-gpu-hang-ms=60000` 后不再被杀），
+  10 s 默认 busy 窗口对我们这台设备偏短。**注意**：60000 是 boot-arg 临时值，不在源码默认里；
+  `1fcae1b` 的源码修复（busy-aware，默认 10000 ms）仍未以新内核集合上机验证成功（上机的是丢 Y700 专属内容
+  的错误构建，已回退，见 §10.2）。
+- 以后要长期用 60 s：跑完整 Y700 覆盖层重建后，只把 `busy_ms/busyMs` 默认改大（或建真实 BOOT.BIN 时带上该 boot-arg），
+  并把 `sm8750-gpu-hang-ms=60000` 计入 `HANDOFF §7` 的产物哈希表；不要再用「上游对象集合 + watchdog 改动的 55 个
+  重编对象」的不完整构建根直接刷机。
