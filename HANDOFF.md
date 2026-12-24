@@ -1118,3 +1118,42 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
   备份当前 bundle 后用现有刷机流程替换，观察 recovery 是否停止。若成功，把 0019 补丁加入
   `native-metal/patches/mesa-a830/`（命名 0005-…）并提交。
 - **注意**：构建/上机还没做，因此 P0 仍“根因已定位、修复未验证”。
+## 24. 2026-12-25 04:26–04:46：本地把 Mesa arm64e 静态库编出来了；0019 作为 0005 进仓库 → CI 构建带修复的 bundle
+
+### 24.1 本地（x86_64 macOS VM）Mesa arm64e 构建成功
+
+- 在 macOS VM（x86_64，macOS 26.7.4，Xcode clang 21）里从 VMware 构建 arm64e Mesa：
+  - pip（Python 3.13）+ meson/ninja/mako/pyyaml/packaging；`/Library/Frameworks/Python.framework/Versions/3.13/bin`
+    的 meson 1.13.1；建 `~/y700-work/pybin/python -> …3.13/bin/python3.13`（mesa 的 meson.build 要名为 `python` 的程序）。
+  - **交叉编译**：VM 是 x86_64，build_mesa_macos.py 在 darwin 下只用 `-target arm64e` 不传 cross-file → meson 把
+    arm64e 测试程序当 native 运行报 `Bad CPU type in executable`。我手写 `~/y700-work/r10-arm64e-cross.txt`
+    （host_machine aarch64/arm64、`needs_exe_wrapper = true`、`c=clang cpp=clang++ ar=ar`），
+    `CFLAGS/CXXFLAGS=-target arm64e-apple-macos14.0 -isysroot $SDKROOT -fstack-protector-strong`，
+    `meson setup r10-mesa-build/build r10-mesa-src --cross-file ...` 同 build_mesa_macos.py 的 -D 选项 → 成功。
+  - bison：Xcode 的 /usr/bin/bison 是 2.3（不支持 mesa 的 %code / -W）→ conda-forge 的 bison 3.8.2 二进制在这台
+    macOS 26 上 segfault（rc=139）→ 改从 GNU 源码 `https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.gz` 编译
+    → `~/y700-work/bison-install/bin/bison` 3.8.2 可用。把 build.ninja 里的 `/usr/bin/bison` 替换成它
+    （`r10-patch-ninja-bison.py`），并去掉 `-Werror -Wcounterexamples`。
+  - **结果：427/427 目标全过，11 个静态库全在**（`…/r10-mesa-build/build/src/freedreno/ir3/libfreedreno_ir3.a`
+    1.2 MB，`lipo -archs` = arm64e；`libnir.a` 11.4 MB 等），含 `is_loop_exit` 的 ir3_legalize.c。
+  - 相关文件：`.work/r10-arm64e-cross.txt`、`r10-meson-setup3.sh`、`r10-patch-ninja-bison.py`、`r10-bison-src.sh`、
+    `r10-check-libs.sh`（上传到 VM 的 `~/y700-work/`）。
+
+### 24.2 要出 bundle 还差 Rust FFI；改走 GitHub Actions
+
+- `build_bundle_macos.py` 还需要 Rust arm64e 静态库 `libnative_metal_v2_ffi.a`（`--ffi-lib` 可预给；VM 无 cargo/rustup）。
+- 仓库 `.github/workflows/native-metal.yml` 有 `native-metal-bundle` job（runs-on xcode-27）：自动 mesa 构建→bundle→
+  upload-artifact `NativeAdrenoMetal-bundle`。**之前 3 次运行都失败**：`ModuleNotFoundError: No module named 'mako'`
+  （isaspec `decode.py` 的 shebang 是 `#!/usr/bin/env python3`，在 runner 上解析到 homebrew python3.15，没装 mako；
+  venv 只有 `python` 没 `python3`）。
+- 已做（commit **`4678196`**，已 push）：
+  1. `native-metal/patches/mesa-a830/0005-ir3-let-the-fibers-that-left-a-loop-first-catch-up.patch`
+     = 上游 y700 的 0019（73 行，ir3_legalize.c）。
+  2. `.github/workflows/native-metal.yml`：Install 步骤里加
+     `ln -sf "$RUNNER_TEMP/tools-venv/bin/python" "$RUNNER_TEMP/tools-venv/bin/python3"`，让 decode.py 的 shebang
+     解析到 venv python（有 mako）。
+- **CI 已被 push 触发**：workflow run **51664147048**（head 4678196，queued at 04:45:56Z）。下一步：等它跑完，
+  从 artifact `NativeAdrenoMetal-bundle` 下载带 0005 的 bundle → 备份设备当前 bundle →
+  用现有刷机流程替换 `/System/Library/Extensions/NativeAdrenoMetal.bundle` → 看 recovery 是否消失。
+- 备注：`native-metal/patches/mesa-a830` 的 sticky 缓存 key 是 `hashFiles('…mesa-a830/*.patch')`，加了 0005 自动失效重建。
+- 这轮有**实际代码变更**（0005 补丁 + workflow 修复），与之前 6 组只改 env 的实验不同。
