@@ -1041,3 +1041,43 @@ jobs in flight replayed: 1 (fences 6510-6510): 4:loginwindow x1` → 就是 pid 
 inline commit 关闭**不修**。截至此，已试的 6 组开关（TPG 特化、CS_TILED、AIR 控制流、CS_MAX_PER_CB=50、inline commit，
 加 §12 的窗口）全部证伪。设备 04:12：recoveries 24，diag300，mediaanalysisd pid 5794，
 env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
+## 23. 2026-12-25 04:13–04:25：突破性线索——上游 y700 12-24 的 Mesa ir3 循环退出修复，我们的 pin 没有
+
+### 23.1 发现
+
+- 我们把设备上的 shader dump 取回分析（`.work/r10-sh_418300.ir3` 19584 B / `r10-sh_3b3cc12f00.ir3` 8320 B，经串口
+  base64+gzip 传回；VA 418300 = 卡死提交里的 `ndArrayIdentityTranspose instrlen=153 regs=27`）。
+- 上游 y700 仓库（~/upstream-y700）在 **2026-12-24** 有一条提交
+  `368aaed3 metal: patch Mesa to wait for every thread that left a loop`
+  → 新增 `userland/metal/mesa/0019-ir3-Let-the-fibers-that-left-a-loop-first-catch-up.patch`（73 行，改
+  `src/freedreno/ir3/ir3_legalize.c`：`is_loop_exit()` + `resolve_dest_block()` 的 reconvergence 判断 +
+  `mark_jp()` 跳过空 block 的处理）。
+  提交说明：**“A prefix sum at the end of a branch lost the last thread of each eight: the block behind its loop
+  held only a jump and was skipped, and with it the point where the threads that had left the loop first catch up.”**
+  补丁正文：last branch of a scan or elect loop 往回跳时，没完的 fiber 在循环后的指令处等；若那个 block 只有一个
+  jump，`opt_jump()` 会把 branch 领过去，而 `(jp)` 跟着 block 走 → 最后一个 fiber 独自跳过，等待的 fibers 再也
+  不运行。并且它 “takes a scan at the end of an if to get there”。
+- **我们的 NativeMetal 用 Mesa pin `85fda3b36405bcaea8bffc64aa4f2651dc90770d`**（`manifests/mesa_pin.json`），
+  该 commit 是 **2026-03-07 创作、2026-06-30 合入**（gitlab 查证）——**早于 12-24 的这个修复**。
+  我们的 `native-metal/patches/mesa-a830/` 只有 4 个补丁（0001 pvtmem 倍化、0002 array-to-ssa、0003 preamble
+  promote、0004 darwin host build），**没有这个 ir3_legalize 修复**。
+  上游 0019 的 `series` 也是 12-24 才加进去（`git show 368aaed3` 显示它同时改 series）。
+- 这与我们的观测完全吻合：卡死的 dispatch 里 `reduce_stitched`（前缀和/归约）、`reduce_multiple_passes_axes_add`、
+  `ndArrayLUTGEMV_xReduce` 等多属于 scan/reduce 类；并且 “a prefix sum at the end of a branch” 正是 MPSGraph
+  归约的形态。此修复一旦缺失，某条 shader 的 warp 会**永久等待**→ 不返回 → watchdog 到点 → 我们的 6 组
+  “改 dispatch / 改优化 / 改截断” 开关都治不了（它们不改变这段错误的分支角标），也解释了“改编译选项后卡点前移
+  / 变成 83-dispatch”（不同的 shader 二进制，哪条先踩到谁先挂）。
+
+### 23.2 状态与下一步
+
+- 设备（04:25）：recoveries 24，diag300（hang-ms=300000），mediaanalysisd pid 5794，
+  env：LOG_ALL_SUBMITS、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、`NM_V2_DISABLE_INLINE_COMMIT=1`。
+- 我们**还没有** Mesa 源码树（WSL 和 macOS VM 里都只找到 native-metal 源码和 4 个补丁、找不到 Mesa checkout /
+  libfreedreno_ir3.a 等）；VM 上只有 kext 的编译环境。要“真正修”，需要：
+  1) 拿 Mesa pin 85fda3b 的源码树（或上游 y700 的 `pins/mesa.lock.toml` 里要的 Mesa 树），
+  2) 把上游 0019 的 73 行补丁应用到 `src/freedreno/ir3/ir3_legalize.c`，
+  3) 重新构建 `NativeAdrenoMetal.bundle`（air-to-nir 的 mesa 静态库、ir3encode/decode、isaspec……），
+  4) 上机验证 recovery 是否消失。
+- 本轮**只做到定位**，没有改代码、没有上机。这是一条**首次有明确上游修复可对照**的根因假设（之前 6 组全证伪）。
+- 相关文件（主机）：`.work/r10-sh_418300.ir3`、`r10-sh_3b3cc12f00.ir3`、`.work/wsl-r10-*.sh`；
+  上游补丁在 WSL `/home/xran/upstream-y700/userland/metal/mesa/0019-*.patch`。
