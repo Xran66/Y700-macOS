@@ -154,26 +154,57 @@ uint32_t tex_format_cpp(uint16_t fmt) {
     }
 }
 
-bool ubwc5_block_dims(uint32_t cpp_times_samples, uint32_t &bw, uint32_t &bh,
+bool is_r8g8_2comp_format(uint16_t fmt) {
+    return fmt == NM_FMT_RG8_UNORM || fmt == NM_FMT_RG8_SNORM ||
+           fmt == NM_FMT_RG8_UINT || fmt == NM_FMT_RG8_SINT;
+}
+
+bool ubwc5_block_dims(uint16_t pixel_format, uint32_t sample_count,
+                      uint32_t &bw, uint32_t &bh,
                       uint32_t &pitch_align, uint32_t &height_align) {
-    // Mesa 85fda3b36405 fd6_layout.c fdl6_tile_alignment + ubwc_blockwidth table (A7xx/A8xx).
-    switch (cpp_times_samples) {
-        case 2u:
-            bw = 16u; bh = 8u; pitch_align = 128u; height_align = 32u; return true;
-        case 4u:
-            bw = 16u; bh = 4u; pitch_align = 256u; height_align = 16u; return true;
-        case 8u:
-            bw = 8u;  bh = 4u; pitch_align = 256u; height_align = 16u; return true;
-        case 16u:
-            bw = 4u;  bh = 4u; pitch_align = 256u; height_align = 16u; return true;
-        case 32u:
-            bw = 4u;  bh = 2u; pitch_align = 256u; height_align = 16u; return true;
-        case 64u:
-            bw = 2u;  bh = 2u; pitch_align = 256u; height_align = 16u; return true;
-        default:
-            // Note: 1bpp (8-bit single-plane) UBWC disabled conservatively pending silicon quirk gate.
-            return false;
+    // Match Mesa 85fda3b36405 fd6_layout.c fdl6_get_ubwc_blockwidth + fdl6_tile_alignment
+    // (and the A740 UBWC4 layout engine the ObjC++ heap allocator uses for A830):
+    //   * block dims come from total cpp (base cpp * samples), with the r8g8 16x8 and
+    //     low-bpp-MSAA special cases;
+    //   * pitchalign = 64 * cpp (with the cpp==2 -> 256 and r8g8/cpp==1 -> 128 quirks);
+    //   * the old table pinned every cpp>=4 format to 256B, which rejected RGBA16F
+    //     (cpp=8, pitch 512B) UBWC4 textures in packTexDesc.
+    const uint32_t base_cpp = tex_format_cpp(pixel_format);
+    if (base_cpp == 0u) return false;
+    const uint32_t samples = sample_count ? sample_count : 1u;
+    const bool r8g8 = is_r8g8_2comp_format(pixel_format) && samples == 1u;
+    if (r8g8) {
+        bw = 16u; bh = 8u; pitch_align = 128u; height_align = 32u;
+        return true;
     }
+    if (base_cpp <= 2u && samples > 1u) {
+        if (samples == 2u) { bw = 8u; bh = 4u; }
+        else if (samples == 4u) { bw = 4u; bh = 4u; }
+        else if (samples == 8u) { bw = 4u; bh = 2u; }
+        else return false;
+    } else {
+        switch (base_cpp * samples) {
+            case 1u:  bw = 16u; bh = 4u; break;
+            case 2u:  bw = 16u; bh = 4u; break;
+            case 4u:  bw = 16u; bh = 4u; break;
+            case 8u:  bw = 8u;  bh = 4u; break;
+            case 16u: bw = 4u;  bh = 4u; break;
+            case 32u: bw = 4u;  bh = 2u; break;
+            default:  return false;
+        }
+    }
+    const uint32_t cpp_total = base_cpp * samples;
+    uint32_t pitch_rel = 0u;
+    while ((1u << pitch_rel) < cpp_total) ++pitch_rel;
+    height_align = 16u;
+    if (cpp_total == 1u) {
+        pitch_rel = 1u;
+        height_align = 32u;
+    } else if (cpp_total == 2u) {
+        pitch_rel = 2u;
+    }
+    pitch_align = 1u << (pitch_rel + 6u);
+    return true;
 }
 
 void format_default_swizzle_a8xx(uint16_t fmt, enum a8xx_tex_swiz base[4]) {
@@ -284,11 +315,8 @@ NmEmitStatus nm_a830_compute_ubwc5_layout(uint32_t width,
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
     const uint32_t cpp = tex_format_cpp(pixel_format);
-    if (cpp == 0u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-    }
     uint32_t bw = 0u, bh = 0u, pitch_align = 0u, height_align = 0u;
-    if (!ubwc5_block_dims(cpp * samples, bw, bh, pitch_align, height_align)) {
+    if (!ubwc5_block_dims(pixel_format, samples, bw, bh, pitch_align, height_align)) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
@@ -645,7 +673,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
             }
             const uint32_t cpp = tex_format_cpp(params->pixel_format);
             uint32_t bw = 0u, bh = 0u, pa = 256u, ha = 16u;
-            if (cpp == 0u || !ubwc5_block_dims(cpp * samples, bw, bh, pa, ha)) {
+            if (!ubwc5_block_dims(params->pixel_format, samples, bw, bh, pa, ha)) {
                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
             }
             const uint32_t min_pitch = align_up_u32(params->width * cpp * samples, pa);
@@ -688,7 +716,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         }
         const uint32_t cpp = tex_format_cpp(params->pixel_format);
         uint32_t bw = 0u, bh = 0u, pa = 256u, ha = 16u;
-        if (ubwc5_block_dims(cpp * samples, bw, bh, pa, ha)) {
+        if (ubwc5_block_dims(params->pixel_format, samples, bw, bh, pa, ha)) {
             pitchalign_shift = log2_exact_u32(pa);
         }
     }

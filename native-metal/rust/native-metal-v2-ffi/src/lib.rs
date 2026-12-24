@@ -11917,6 +11917,27 @@ fn batch_commit_impl(
                         core::ffi::CStr::from_ptr(p).to_str().unwrap_or("")
                     }
                 };
+                // Diagnostic: dump the exact failing CommandBatch in NMEMITF2 layout so
+                // tools/nm-emit-replay can reproduce it on the host.
+                {
+                    use std::io::Write;
+                    let path = format!("/tmp/nm-emit-fail-{}-{}.bin", std::process::id(), next_id);
+                    if let Ok(mut f) = std::fs::File::create(&path) {
+                        let mut hdr = Vec::with_capacity(44 + frozen.batch_bytes.len());
+                        hdr.extend_from_slice(b"NMEMITF2");
+                        hdr.extend_from_slice(&as_gen.to_le_bytes());
+                        hdr.extend_from_slice(&(rc as i32).to_le_bytes());
+                        hdr.extend_from_slice(&cfg.max_dwords_per_ib.to_le_bytes());
+                        hdr.extend_from_slice(&cfg.max_bo_refs_per_ib.to_le_bytes());
+                        hdr.extend_from_slice(&cfg.max_relocs_per_ib.to_le_bytes());
+                        hdr.extend_from_slice(&cfg.max_segments.to_le_bytes());
+                        hdr.extend_from_slice(&cfg.chip_id.to_le_bytes());
+                        hdr.extend_from_slice(&cfg.flags.to_le_bytes());
+                        hdr.extend_from_slice(&frozen.batch_bytes);
+                        let _ = f.write_all(&hdr);
+                        let _ = f.sync_all();
+                    }
+                }
                 if let Ok(mut g) = d.inner.lock() {
                     if pin_in_phase1 {
                         let freed = g.registry.unpin_prepared_leases(&frozen.leases);
