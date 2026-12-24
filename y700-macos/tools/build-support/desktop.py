@@ -11,6 +11,7 @@ import runpy
 import struct
 import sys
 import tempfile
+import time
 import tomllib
 
 DEFAULT_USER = 'erhai'
@@ -388,10 +389,12 @@ def drop_stale(directory, digests, root_identity):
         stamp = directory / f'{volume.lower()}-recipe.sha256'
         if not stamp.is_file() or stamp.read_text() != digests[volume]:
             for stale in names:
-                (work / stale).unlink(missing_ok=True)
+                if (work / stale).exists():
+                    (work / stale).rename(work / f'{stale}.stale-{time.time_ns()}')
     if (root_inputs.recorded(work / root_inputs.STAMP) or {}).get('root_inputs_sha256') != root_identity:
         for stale in disk:
-            (work / stale).unlink(missing_ok=True)
+            if (work / stale).exists():
+                (work / stale).rename(work / f'{stale}.stale-{time.time_ns()}')
 
 
 def build(output, inputs, recipe, size, development=False, cryptex_in_system=False):

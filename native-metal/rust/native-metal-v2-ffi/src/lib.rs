@@ -13695,6 +13695,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         74 => PixelFormat::Rgba8Sint as u16,            // MTLPixelFormatRGBA8Sint
         80 => PixelFormat::Bgra8Unorm as u16,           // MTLPixelFormatBGRA8Unorm
         81 => PixelFormat::Bgra8UnormSrgb as u16,       // MTLPixelFormatBGRA8Unorm_sRGB
+        550 | 551 => PixelFormat::Rgba16Float as u16,   // private RGB10A8_2P_XR10 owned target (A830 widgets)
         90 => PixelFormat::Rgb10A2Unorm as u16,         // MTLPixelFormatRGB10A2Unorm
         91 => PixelFormat::Rgb10A2Uint as u16,          // MTLPixelFormatRGB10A2Uint
         92 => PixelFormat::Rg11B10Float as u16,         // MTLPixelFormatRG11B10Float

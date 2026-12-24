@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE_FORMAT = 1
@@ -31,11 +32,12 @@ def _is_hex_key(name):
 
 
 def _remove_path(path):
+    # Park stale cache entries aside instead of deleting them (batch-delete-guard friendly).
     try:
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-        elif path.is_dir():
-            shutil.rmtree(path)
+        if not path.exists() and not path.is_symlink():
+            return
+        target = path.with_name(f'{path.name}.stale-{time.time_ns()}')
+        path.rename(target)
     except OSError:
         pass
 

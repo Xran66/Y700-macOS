@@ -2930,6 +2930,48 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(())
     }
 
+    /// Submits through the tunnel, retrying while the kernel refuses with `kIOReturnBusy`
+    /// (0xe00002d5: the caller's range has a job in flight, or recovery is finishing) or
+    /// `NativeAdrenoSubmitRetry`/`kIOReturnNoSpace` (0xe00002db: ring temporarily full).
+    /// Nothing was queued on these statuses, so re-issuing the same request is safe. This
+    /// keeps a cross-process GPU recovery from surfacing as a hard command-buffer failure
+    /// in innocent clients; the wait is bounded (NM_V2_SUBMIT_BUSY_WAIT_US, default 3 s).
+    /// The kernel watchdog needs ~0.5-2 s to flag a hung job before `recover()` clears its
+    /// range, so a short wait would surface as a spurious CB failure during recovery.
+    fn call_submit_tunnel_retry(
+        transport: &mut T,
+        method_id: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        const K_IORETURN_BUSY: u32 = 0xe000_02d5;
+        const K_IORETURN_NO_SPACE: u32 = 0xe000_02db;
+        let max_wait_us: u64 = std::env::var("NM_V2_SUBMIT_BUSY_WAIT_US")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3_000_000);
+        if max_wait_us == 0 {
+            return transport.call_tunnel(method_id, input, output);
+        }
+        let start = std::time::Instant::now();
+        let mut sleep_us: u64 = 200;
+        loop {
+            match transport.call_tunnel(method_id, input, output) {
+                Err(XnuAdrenoError::IoKitError { method: m, status })
+                    if m == method_id
+                        && matches!(status as u32, K_IORETURN_BUSY | K_IORETURN_NO_SPACE) =>
+                {
+                    if start.elapsed().as_micros() as u64 >= max_wait_us {
+                        return Err(XnuAdrenoError::IoKitError { method: m, status });
+                    }
+                    std::thread::sleep(core::time::Duration::from_micros(sleep_us));
+                    sleep_us = (sleep_us * 2).min(2_000);
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Uploads one or more PM4 IB word slices into kernel BOs and submits them via
     /// `NativeAdrenoMethodSubmit` (up to `NativeAdrenoAbiMaxBuffers = 128` IBs/submit).
     /// On any mid-call error, unwinds all temporary IB BOs, CPU maps, and IOVA ranges (#179.3).
@@ -3673,7 +3715,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         .copy_from_slice(as_bytes(&leg));
                 }
             }
-            let res = self.transport.call_tunnel(
+            let res = Self::call_submit_tunnel_retry(
+                &mut self.transport,
                 method::SUBMIT_MANIFEST,
                 as_bytes(&mreq),
                 as_bytes_mut(&mut rep),
@@ -3687,8 +3730,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     })
             ) {
                 self.manifest_submit_supported = false;
-                self.transport
-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                Self::call_submit_tunnel_retry(
+                    &mut self.transport,
+                    method::SUBMIT,
+                    as_bytes(&sub),
+                    as_bytes_mut(&mut rep),
+                )
             } else {
                 if res.is_ok() {
                     self.manifest_submit_count += 1;
@@ -3713,7 +3760,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     bytes: access,
                 };
             }
-            let res = self.transport.call_tunnel(
+            let res = Self::call_submit_tunnel_retry(
+                &mut self.transport,
                 method::SUBMIT,
                 as_bytes(&sub_scoped),
                 as_bytes_mut(&mut rep),
@@ -3726,14 +3774,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 })
             ) {
                 self.scoped_submit_supported = false;
-                self.transport
-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                Self::call_submit_tunnel_retry(
+                    &mut self.transport,
+                    method::SUBMIT,
+                    as_bytes(&sub),
+                    as_bytes_mut(&mut rep),
+                )
             } else {
                 res
             }
         } else {
-            self.transport
-                .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+            Self::call_submit_tunnel_retry(
+                &mut self.transport,
+                method::SUBMIT,
+                as_bytes(&sub),
+                as_bytes_mut(&mut rep),
+            )
         };
         if let Err(e) = submit_res {
             let g = self.address_space_generation;

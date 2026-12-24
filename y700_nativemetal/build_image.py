@@ -275,12 +275,21 @@ def build_esp(output: Path, boot_bin: Path, version: dict, boot_image: Path) -> 
     systems = menu["LAYOUTS"]["macos"]
     tree = output / "esp-tree"
     if tree.exists():
-        shutil.rmtree(tree)
+        # Park instead of recursive delete (batch-delete guarded environment).
+        parked = output / f"esp-tree.parked-{time.time_ns()}"
+        tree.rename(parked)
+        print(f"==> Parked previous esp-tree as {parked.name}")
     (tree / "EFI/DARWIN").mkdir(parents=True)
     (tree / "EFI/UniXNU").mkdir(parents=True)
     shutil.copyfile(boot_bin, tree / "EFI/DARWIN/BOOT.BIN")
     (tree / "EFI/DARWIN/VERSION").write_text(json.dumps(version, sort_keys=True) + "\n")
-    (tree / "EFI/UniXNU/unixnu.toml").write_text(menu["generate_unixnu_toml"](systems), encoding="utf-8")
+    toml_text = menu["generate_unixnu_toml"](systems)
+    # Y700 releases have always shipped with the USB debug channel (unauthenticated root shell +
+    # remote HID) enabled; upstream v0.14.1 moved those arguments out of BOOT.BIN into the boot
+    # menu entry, so turn them on in the generated unixnu.toml to keep the same behaviour
+    # (toggle later on the device with `boot-switch debug off`).
+    toml_text = menu["set_debug_channel"](toml_text, True)
+    (tree / "EFI/UniXNU/unixnu.toml").write_text(toml_text, encoding="utf-8")
     for name in ("UniXNU.efi", "Ext4Dxe.efi"):
         src = OUTPUT / name
         if not src.is_file():

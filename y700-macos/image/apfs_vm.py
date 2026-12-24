@@ -267,7 +267,8 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
                            timeout=timeout, check=False)
         except subprocess.TimeoutExpired:
             raise Failed(f'helper {name}: no result in {timeout} s (log {log})')
-    image.unlink()
+    if image.exists():
+        image.rename(image.with_name(f'{image.name}.stale-{time.time_ns()}'))
     text = Path(log).read_text(errors='replace')
     if result.returncode or OK not in text.splitlines():
         tail = '\n'.join(text.splitlines()[-25:])

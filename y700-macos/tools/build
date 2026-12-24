@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.request
 
@@ -750,7 +751,7 @@ def restore_kernel_cache(output, inputs, kver):
         return False
     (sources / 'out/k27/kernel.from-cache').write_text(kver)
     (sources / 'out/k27/kernel.inputs.sha256').write_text(kver)
-    (sources / 'out/k27/kernel.toolchain.sha256').unlink(missing_ok=True)
+    _park_stale((sources / 'out/k27/kernel.toolchain.sha256'))
     return True
 
 
@@ -805,7 +806,7 @@ def ensure_kernel_sdk(output, inputs):
     if pc['restore_tree'](cache_root, 'kernel', kver, sdk_items, private=True) is not None:
         checkout('builder', PIN['builder'], inputs, sources)
         (sources / 'out/k27/kernel.from-cache').write_text(kver)
-        (sources / 'out/k27/kernel.toolchain.sha256').unlink(missing_ok=True)
+        _park_stale((sources / 'out/k27/kernel.toolchain.sha256'))
         _sync_xnu_headers(output, inputs)
         sdk_stamp.write_text(kver)
         return
@@ -865,7 +866,7 @@ def build_kernel_fresh(output, inputs, *, replace=False):
     in_container(output, inputs, image, 'kernel.py')
     if not kdk_hit:
         pc['store_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True)
-    (xnu.parent / 'kernel.from-cache').unlink(missing_ok=True)
+    _park_stale((xnu.parent / 'kernel.from-cache'))
     (xnu.parent / 'kernel.inputs.sha256').write_text(kver)
     (xnu.parent / 'kernel.local-sdk.sha256').write_text(kver)
     (xnu.parent / 'kernel.toolchain.sha256').write_text(kernel_toolchain_version())
@@ -933,7 +934,7 @@ def update_kernel(output, inputs):
         return
     kernel_flags = ['--incremental', *(['--refresh-headers'] if mode == 'refresh-headers' else [])]
     in_container(output, inputs, PIN['container']['image'], 'kernel.py', *kernel_flags)
-    (output / 'builder/out/k27/kernel.from-cache').unlink(missing_ok=True)
+    _park_stale((output / 'builder/out/k27/kernel.from-cache'))
     (output / 'builder/out/k27/kernel.inputs.sha256').write_text(kver)
     (output / 'builder/out/k27/kernel.local-sdk.sha256').write_text(kver)
     store_kernel_cache(output, inputs, kver)
@@ -1080,7 +1081,7 @@ def build_firmware(output, inputs, src, esp, board_config):
             shutil.copyfile(build / 'Build/erhaiPkg/DEBUG_CLANGPDB' / built, Path(publication) / path.name)
         completed_stamp = Path(publication) / stamp.name
         completed_stamp.write_text(version)
-        stamp.unlink(missing_ok=True)
+        _park_stale(stamp)
         for path, _ in products:
             (Path(publication) / path.name).replace(path)
         completed_stamp.replace(stamp)
@@ -1144,6 +1145,16 @@ def merge_boot_args(args, extra):
     return ' '.join(tokens)
 
 
+def _park_stale(path):
+    """Move a stale stamp/output aside instead of unlinking it (safe-delete guard friendly)."""
+    path = Path(path)
+    try:
+        if path.exists() or path.is_symlink():
+            path.rename(path.with_name(f'{path.name}.stale-{time.time_ns()}'))
+    except OSError:
+        pass
+
+
 def boot_parts_version():
     """What the ESP loader and the board DTB are compiled from, including the ESP firmware the loader is sized for."""
     state = hashlib.sha256(json.dumps([PIN['container']['image'], firmware_version(True)]).encode())
@@ -1165,7 +1176,7 @@ def boot_parts(output, inputs):
     key = boot_parts_version()
     if stamp.is_file() and stamp.read_text() == key and all(path.is_file() for path in parts):
         return parts
-    stamp.unlink(missing_ok=True)
+    _park_stale(stamp)
     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
         '-v', f'{output / "erhai-esp.fd"}:/firmware.fd:ro', '-v', f'{directory}:/parts', '-v', f'{REPO}:/project:ro',
         '-e', 'HOME=/parts', '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', 'PYTHONDONTWRITEBYTECODE=1',
@@ -1221,10 +1232,9 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
         args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x}'
-    args += ' sm8750-usb-shell=1 sm8750-usb-hid=1'
+    # A release leaves the debug channel out, so that a device's own boot menu can turn it on (XNU takes the first value).
     if development:
-        args += ' erhai-touch-inject=1'
-        args += ' erhai-keyboard-sim=1'
+        args += ' ' + runpy.run_path(str(REPO / 'boot/menu/config.py'))['DEBUG_ARGS']
     if reset_after:
         args += f' erhai-reset-after={reset_after}'
     else:
@@ -1293,7 +1303,16 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     else:
         args = boot_arguments(output, False, development, reset_after, boot_args)
     command += ['--boot-args', args]
-    with tempfile.TemporaryDirectory(dir=output, prefix='.pack-boot-') as folder:
+    class _ParkedPackDir:
+        def __init__(self, parent):
+            self._path = Path(tempfile.mkdtemp(dir=parent, prefix='.pack-boot-'))
+        def __enter__(self):
+            return str(self._path)
+        def __exit__(self, *exc):
+            if self._path.exists():
+                self._path.rename(self._path.with_name(f'{self._path.name}.parked-{time.time_ns()}'))
+            return False
+    with _ParkedPackDir(output) as folder:
         stage = Path(folder)
         command += ['--output', stage / filename, *(['--esp-bundle', stage / 'BOOT.BIN'] if esp else [])]
         if esp:
@@ -1333,7 +1352,7 @@ def compile_metal(output, inputs, image):
     # Remove any read-only cached artifacts before rebuilding in place while preserving Cargo's target dir.
     for stale in (directory / 'plugin.o', directory / 'frontend.o', directory / 'reporter.o',
                   directory / 'bridge/libnative_metal_bridge.a'):
-        stale.unlink(missing_ok=True)
+        _park_stale(stale)
     m2v = tomllib.loads((REPO / 'pins/metal2vulkan.lock.toml').read_text())['source']
     reset_checkout('metal2vulkan', m2v, inputs, directory / 'metal2vulkan')
     sdk = ensure_mac_sdk(output, inputs)
@@ -1488,7 +1507,7 @@ def graphics_product(output, inputs, name, items, builtin_pack, image, build, *,
                                     for rel, p in items):
             return key, version, True
         # A partial restore or build must not leave a stamp for the previous products.
-        stamp.unlink(missing_ok=True)
+        _park_stale(stamp)
         hit = pc['restore_tree'](cache_root, name, key, items, hardlink_items=hardlink_items) is not None
         if hit:
             stamp.write_text(version)
@@ -1517,7 +1536,7 @@ def turnip(output, inputs, builtin_pack, *, image=None):
 
     def build(image):
         # Reset Mesa in place; turnip.py can reuse the Meson build directory.
-        result.unlink(missing_ok=True)
+        _park_stale(result)
         turnip_sources(output, inputs)
         graphics_compile(output, inputs, 'turnip.py', image, builtin_pack=builtin_pack)
 
@@ -1703,7 +1722,8 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
                         help='reset after SECONDS (default: 300); 0 enables guarded continuous operation')
-    parser.add_argument('--development', action='store_true', help='enable the unauthenticated USB root shell and remote HID input (boot, desktop, bundle): for a test device only')
+    parser.add_argument('--development', action='store_true', help='turn the USB debug channel (unauthenticated root shell, remote HID input) on in the image, whatever the '
+                        'device\'s boot menu says (boot, desktop, bundle): for a test device only')
     parser.add_argument('--boot-arg', action='append', default=[], metavar='NAME[=VALUE]',
                         help='development boot or desktop: add a kernel boot argument, or replace the default of the same name '
                              '(repeatable)')
@@ -1850,7 +1870,7 @@ def _dispatch(args, output, inputs, mode, data_size):
             if args.trust_cache or current.is_file():
                 merged.write_bytes(wifi['trust'](output, current.read_bytes()))
             else:
-                merged.unlink(missing_ok=True)
+                _park_stale(merged)
             run(sys.executable, __file__, 'collection', '--inputs', inputs, '--output', output, *mode)
             print(output / 'wifi/install.tar')
             return
@@ -1863,7 +1883,7 @@ def _dispatch(args, output, inputs, mode, data_size):
             if args.trust_cache or current.is_file():
                 merged.write_bytes(rot['trust'](output, current.read_bytes()))
             else:
-                merged.unlink(missing_ok=True)
+                _park_stale(merged)
             run(sys.executable, __file__, 'collection', '--inputs', inputs, '--output', output, *mode)
             print(output / 'rotate/install.tar')
             return

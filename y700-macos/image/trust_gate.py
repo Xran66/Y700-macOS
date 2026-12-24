@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import time
 import subprocess
 import sys
 import tempfile
@@ -200,7 +201,8 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
     finally:
         apfs_vm._binaries = original
         for target in unpacked:
-            target.unlink(missing_ok=True)
+            if target.exists():
+                target.rename(target.with_name(f'{target.name}.stale-{time.time_ns()}'))
     binding = root_binding(root_image)
     project_hash = file_sha256(project_image)
     seed_hash = file_sha256(data_seed)

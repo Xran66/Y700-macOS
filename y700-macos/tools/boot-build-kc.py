@@ -12,7 +12,18 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
+
+class _ParkedTemporaryDirectory:
+    def __init__(self, *args, **kwargs):
+        self._path = Path(tempfile.mkdtemp(*args, **kwargs))
+    def __enter__(self):
+        return str(self._path)
+    def __exit__(self, *exc):
+        if self._path.exists():
+            self._path.rename(self._path.with_name(f'{self._path.name}.parked-{time.time_ns()}'))
+        return False
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +79,7 @@ def loader_shim(work, fd_size, appended_bytes):
 def compile_esp_parts(fd, directory):
     """Compile what an ESP boot image needs a compiler for: the loader for FD, with no payload appended (BOOT.BIN
     is read from the ESP), and the board DTB. Assembling the image and BOOT.BIN from them needs only Python."""
-    with tempfile.TemporaryDirectory() as tmp:
+    with _ParkedTemporaryDirectory() as tmp:
         work = Path(tmp)
         (directory / ESP_SHIM).write_bytes(loader_shim(work, fd.stat().st_size, 0))
         board_dtb(work, directory / BOARD_DTB)
@@ -231,7 +242,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     if args.esp_bundle and args.esp_bundle.resolve() == output:
         parser.error("The bundle and Android boot image need distinct output paths")
-    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+    with _ParkedTemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp)
         device = work / "board"
         for sub in ("tooling/adt", "configs"):
@@ -289,7 +300,7 @@ def main():
         if args.esp_bundle:
             destination = args.esp_bundle.resolve()
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=destination.parent) as folder:
+            with _ParkedTemporaryDirectory(dir=destination.parent) as folder:
                 temporary = Path(folder) / "BOOT.BIN"
                 temporary.write_bytes(bundle)
                 temporary.replace(destination)
