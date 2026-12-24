@@ -967,3 +967,26 @@ regs=F/H shared=N pvt=… wg=… rr=… uboMask=… rwBuf=… descVa=0x…`；`C
 - 当前（03:36）：recoveries 18，diag300（hang-ms=300000），mediaanalysisd pid 4766，
   env：LOG_ALL_SUBMITS、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、**NM_AIR_DISABLE_STRUCTURED_CFG/STRUCT_TAIL/NO_STRUCT_SWITCH=1**
   （CS_TILED、TPG_SPEC 已 unset）。屏幕锁屏。P0 未解决。
+## 20. 2026-12-25 03:37–03:44：AIR 控制流优化关闭（第三组）也仍卡在 99-dispatch（recovery 19）
+
+- 03:37 起 pid 4766（NM_AIR_DISABLE_STRUCTURED_CFG/STRUCT_TAIL/NO_STRUCT_SWITCH=1）真正开始提交：
+  #1/#2 空 → #3 83 → … → #9 86 → **#10 99（fence 6417，rc=0）** → #11 2、#12 0 → Busy
+  → #13…#22 都是 0 dispatch、fence 6417（期间反复 `nm_v2_wait_fence failed fence=6417`）。
+- **03:43:21 recovery 19**（uptime 7181.26；`[7181.263862] watchdog: no progress (detail 0x3b00001910), fence 6416 of 6418 submitted,
+  RBBM 00ec1405/00000008`；`[7181.264132] culprit slot 26 mediaanalysisd fence 6417; skipped 1; jobs in flight replayed: 1 (fences 6418-6418)`）。
+  → AIR 结构控制流/结构化尾部/struct switch 关闭也没修；卡点回到 99-dispatch 提交。
+- 旁证：`machdep.sm8750_gpu_recovery` 的 `reports` 字段（=watchdog 报告数）会先于 `recoveries` 变化（reports 19 早于 recoveries 19 出现），
+  读计数时注意两个字段；该行里 `watchdog 19` 与 `recoveries 19` 同步。
+- 三组“变代码生成”开关（TPG 特化、CS tiled、AIR 控制流优化）都不修。卡点总在 83-dispatch（TPG 关）或 99-dispatch
+  （CS_TILED 关、AIR 控制流关、全默认）时出现，取决于哪条 shader 的二进制先“成问题”。
+- 设备（03:44）：recoveries 19，diag300（hang-ms=300000），mediaanalysisd pid 4766，屏幕锁屏。
+  env 仍设：LOG_ALL_SUBMITS=1、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、NM_AIR_DISABLE_STRUCTURED_CFG/STRUCT_TAIL/NO_STRUCT_SWITCH；
+  CS_TILED、TPG_SPEC 已 unset。
+
+### 20.1 本轮的小结（供后续）
+
+已经证伪：超时窗口太短（§12）、busy-aware 语义（§11）、Y700 输入层模块（§11）、TPG 特化（§16/17）、CS tiled（§18）、
+AIR 控制流优化（§19/20）、以及“全进程一大轮 submit”（§15，实际一轮 9 个提交、卡的是中间那个）。
+剩下的可能：某条 shader（NN_unaligned / reduce_stitched / Conv2D / IdentityTranspose / LUTGEMV_xReduce 等）生成
+的 IR3/PM4 在 A830 上会活锁（loop 不收敛），或者是 descriptor/UBO 参数（constlen 绑定）越界导致 shader 无限循环。
+下一步建议把 nm-media.log 里卡死提交的每条 dispatch 的 shader_va 与 nm-cs/*.txt 关联，并结合 nm-cs/*.ir3 反汇编排查。
