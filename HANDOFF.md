@@ -1352,3 +1352,41 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
 - 无新代码改动、无新 bundle；HANDOFF 之外远端 main 未变。
 - 下一步建议：换用上游 y700 的新 Mesa pin `41040220…` 整体重编（19 补丁全含 + 12-24 的 driver 修复），
   或用 §28 的工具盯着「哪条 dispatch 的哪个 shader 的 CFG 才真正异常」继续（如 shader 的 `ub`/desc 参数）
+## 29. 2026-12-25 07:20–07:40：barrier shader 的 occupancy 计算（边界值）+ 对照组确证 shared=0 正常
+
+### 29.1 想验证的假设
+
+`0x3b3e418300`（instrlen=153, tpg=(64,4,1)=256 线程, 8 个 bar.g）若 `max_waves < 4`（waves_per_wg），
+workgroup 内的 wave 就无法同时驻留 → barrier 永远等不齐。Mesa 的 `ir3_get_reg_independent_max_waves`
+（`ir3.c`）里正好有这段检查：`has_barrier && !local_size_variable && max_waves < waves_per_wg` → 报错并 return 0。
+
+### 29.2 用 A830 参数算了一遍（结论：刚好够，不触发）
+
+- `freedreno_devices.py`：a8xx_gen1 `reg_size_vec4=96`；`GPUInfo` 默认 `threadsize_base=64, max_waves=16`；
+  a7xx/a8xx `wave_granularity=2`、`cs_shared_mem_size=32 KiB`；`compiler->branchstack_size=256`（has_dual_wave_dispatch），
+  `compiler->max_branchstack=64`。
+- waves_per_wg = DIV_ROUND_UP(256, 64*1*2) * 2 = 2*2 = **4**。
+- reg-dependent max_waves = 96 / 27 * 2 = **6**（regs=27，整型除法 96/27=3，×2）。
+- branchstack 限的 max_waves = 256 / align(min(branchstack,64),2)。branchstack 若到 64 → 4（**正好 = 4，边界通过**）。
+  所以 reg_independent = min(16, 4..)= 4~16；最终 max_waves = 4~6 ≥ 4 → **Mesa 的 barrier 检查通过，不会 return 0**。
+- NativeMetal `maxTotalThreadsPerThreadgroup`（`_hasBarrier` 时）= min(maxWaves*64, 1024)。
+  maxWaves≥4 → ≥256 → tpg=256 合法。**这条假设暂时不成立**（不排除 `_maxWaves` 实际值更小，但日志里没打）。
+
+### 29.3 对照组确证
+
+- 对照 shader `0x3b3cc12f00`（instrlen 65, 16 stl+16 ldl+2 bar.g, shared=0）出现在 r8 日志的
+  **submit #10 和 #25**（`PRE-SUBMIT #10 … dispatches=86` / `submit #10 rc=0 fence=6270`；#25 同样 `rc=0 fence=6286`）——
+  **成功完成**。→ 「shared=0 且用 stl/ldl + bar.g」是正常可跑的，§28 的判断成立。
+- r8 的 `CS-TPG-SPEC` / `UBO-DIV-SPEC` 里**没有** instr=153 这一条（只有 63/44/56/55/65 的 IdentityTranspose 变体），
+  说明 153 变体来自 r9（CS_MAX_PER_CB=50）那次新编的 shader。r9 的 nm-media.log 现在不在了
+  （设备上的日志是 pid 5794 的旧 r8 日志，`grep 418300` = 0）。
+- 设备当前（07:40）：up 38 min，**recoveries 7**（一直复现）。没设调试 env（重启已清），也没在重新生成 nm-cs。
+
+### 29.4 下一步
+
+- 若要直接看 `max_waves`/`has_barrier`：在 NativeMetal 的 CS-DISPATCH 日志里加两项（`_maxWaves`、`_hasBarrier`）
+  或临时打印 `refl.max_waves`，重编 bundle 上机（成本同 §26）。
+- 或换上游 y700 新 Mesa pin `41040220…` 整体重编（19 补丁全含；12-24 还有 `1fb2dee9`(simdgroups 32)、
+  `c9008e26`(private memory 布局)、`133f2910`(private memory 指针)、`8621e4d7`(simdgroups 行填充) 等 driver 改动可看）。
+- 也可以从 §28 的反汇编继续：153 指令 shader 的 8 个 bar.g 之间各有 ~300 条指令、64 stl+64 ldl；
+  检查这些 `stl/ldl` 的偏移量（`l[r0.w]` 等）是否可能超过 shared 窗口（shared=0 时硬件窗口多大？）
