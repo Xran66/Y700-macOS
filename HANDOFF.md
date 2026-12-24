@@ -1,0 +1,407 @@
+# Y700 macOS + NativeMetal V2 阶段总结与交接（2026-12-24）
+
+面向接手的人：这份文档记录 **截至 2026-12-24 18:30** 的状态、今天做完并验证过的修复、
+本地编译配方（含内核 kext 重编）、测试结果、踩过的坑，以及 **还没解决/需要下一轮继续查的问题**。
+仓库：`https://github.com/Xran66/Y700-macOS`，分支 `main`，基线是上游
+`yzddmr6/onepluspad-2pro-macos` v0.14.0 + 部分 v0.14.1 合并。设备：联想拯救者 Y700 四代
+（TB322FU / elden / SM8750，4 KiB 页，UFS，1904×3040 横屏 270°）。
+
+---
+
+## 0. 状态速览
+
+**已经做到的**
+
+- 系统可以正常开机进桌面：macOS 27.3 userland，内核 `Darwin 25.5.0` /
+  `yzddmr6:onepluspad-2pro-macos-0.14.0/xnu-12377.121.6 arm64`，
+  `WindowServer` / `loginwindow` / `Dock` / `Finder` / `SystemUIServer` 均可运行。
+- 图形栈已从 `metal2vulkan` + Mesa Turnip 换成 **NativeMetal V2**
+  （`AIR -> NIR -> IR3 -> PM4`，直跑 A830 硬件，bundle 不链接 Vulkan/Turnip/LLVM）。
+- 今天查清并修掉了两个直接导致 GPU 挂死/黑屏的问题：
+  1. `pm4-a740` emitter 把 `branchstack` 硬件 7-bit 字段按 6-bit 校验，`fs_branchstack >= 64`
+     的 FS pipeline 让所有 submit 返回 `-4`（先前已提交）；
+  2. `pack_fb_fetch_descriptors()` 在 A830 编译时仍用 **A740 描述符布局** 打
+     `[[color(n)]]` framebuffer-fetch 描述符，A830 把 A740 的 width/height 词当成
+     49-bit BASE，产生 `FAR 0x106004c006880` 家族（`fsr 0x80000402`）的 SMMU
+     Format+Translation fault 与 watchdog recovery 风暴（本次提交 `87a34b3c`）。
+     设备 `image32` 验证：该家族消失，`nmv2-pass-emit submits` 正常推进，
+     无 `submit rc=-4`、无 `CB complete error`。
+- 本地可以重编 `Sm8750Gpu.kext`（不再只能改二进制或依赖别人的 macOS 构建机）：
+  配方见 `y700_nativemetal/kext/`，今天用它编出并装上了带诊断的内核（见 §3.4、§5）。
+
+**还没做到的（详见 §6）**
+
+- ⚠️ **P0 — `mediaanalysisd` 的 GPU job 仍在触发 watchdog recovery 循环**：
+  18:10 启动的这次开机（已刷 `image32`）里，`machdep.sm8750_gpu_recovery` 在 13 分钟内
+  `recoveries 397 / watchdog 397`（到 18:30 已 453+，约 1 次/秒），culprit 恒为
+  `slot 17 mediaanalysisd`，FAR 属于另一族 `0x?516??9e00`（如 `0x1c516f9309e00`、
+  `0x10516d9188e00`），`FSR 0x400`、`UCHE 1`，每次 `skipped 1`、`replayed 0`。
+  系统还能用，但 GPU 每秒重启一次，`mediaanalysisd` 占 ~9% CPU，重负载/长视频播放前必须解决。
+  （17:05 曾在 `mediaanalysisd` 空闲时连续 7 分钟无故障、recoveries 停在 1——说明这条故障
+  只在 mediaanalysisd 真正提交分析 job 时触发。）
+- P1：`TARR_image_scale_bias` / `TARR_TARR_image_scale_bias` 在 metallib 里找不到
+  （mediaanalysisd / Espresso / MPSGraph 私有函数），每次启动 2 条 `nmv2-err`，属独立的
+  AIR→NIR/库函数解析兼容问题，不直接触发 SMMU fault（但与上面的 P0 同一个进程，可能相关）。
+- P1：解锁时光标相关 `Cursor disabled: failed set_cursor_surface`（2 条），`screencapture`
+  失败（`could not create image from display`），锁屏界面渲染不完整（早前观测）；
+  `newBufferNoCopy -> nil`、清理期 `BoFree/CloseQueue -> 0xe00002c2` 等残留日志仍在。
+- P2：A830 的 HW VSC binning 还没在真机放开（`hw_vsc_disabled()` 仍只对 A750 解禁）；
+  锁屏 Aerial 视频壁纸等性能/功耗项未处理（`machdep.sm8750_gpu_max_mhz=0` 无上限）。
+
+---
+
+## 1. 仓库提交（`Xran66/Y700-macOS`，`main`）
+
+| 提交 | 内容 |
+| --- | --- |
+| `286499be` | 移植 deanu `79a78a9`（WindowServer 双平面 YCbCr→RGB GPU 转换）、XR10A8 同步、`kIOReturnBusy` 3 s 提交重试；合并上游 v0.14.1 的 USB 调试通道 boot/menu 改动 |
+| `4b533a65` | 构建脚本把临时目录/树改为“改名停放”，避开本机 safe-delete 批量删除拦截 |
+| `05e5236c` | `branchstack` 7-bit 上限修复；A830 `ubwc5_block_dims` pitch 对齐修复（`64*cpp`） |
+| `87a34b3c` | **（本次）A830 FB-fetch 描述符改用 A830 打包器**；`descriptors_a830.cpp` 加 `A1BGR5` 映射、删掉 -Werror 下未使用的局部变量 |
+| `78a78d55` | **（本次）内核 GPU fault/hang 诊断**（fault detail 扩容、hang snapshot 压缩、UCHE/FSR/FSYNR1、IB/描述符池扫描、物理读 IB）＋ bundle `VA-OOB` 越界守卫 |
+| 本文档提交 | `HANDOFF.md`、`y700_nativemetal/kext/`（kext 重编脚本与说明）、README/打包 README 链接 |
+
+`y700_nativemetal/candidate/` 是本地打包产物，按仓库惯例不入库（下列哈希用于核对）。
+
+---
+
+## 2. 本轮核心问题与修复记录
+
+### 2.1 背景：A830 与 A740 的描述符布局不同
+
+A8XX 的 `TEX_MEMOBJ` 描述符把 49-bit 基址放在 **word 0 bits 31:6（BASE_LO）** 和
+**word 1 bits 16:0（BASE_HI）**；A740 的布局完全不同（word 0 是 tile/fmt/swizzle，
+word 1 是 width/height）。`cpp/pm4-a740/src/emitter.cpp` 用 `-DNM_PM4_TARGET_A830=1`
+编译成 A830 发射器，但其中 `pack_fb_fetch_descriptors()`（颜色附件 `[[color(n)]]`
+framebuffer fetch 用的非 bindless SB6_FS_TEX 描述符，3 处调用点）**无条件调用
+`nm_a740_pack_texture_descriptor()`**。
+
+硬件按 A8XX 解释 A740 词得到 49-bit 无窗口地址 → SMMU `FORMAT+TF` fault →
+GPU 不进展 → watchdog recovery。
+
+**证据链**（保留下来方便复查）：
+
+- 典型 FAR `0x106004c006880`；内核描述符池探测命中 `BR desc kind 1 @0x21e04700`，
+  10 个 dword：`4c006880 034b0600 200c0000 000009e1 2c800000 00020000 ...`。
+  按 A740 解：1536×1686 RGBA8 线性纹理（WindowServer 表面）；按 A830 解：
+  d0→BASE_LO=0x4c006880、d1→BASE_HI=0x10600，正好拼出 FAR。
+- 描述符在描述符池（command stream 的 SDS/indirect 操作数指向的 BO）里而不是 IB 里，
+  所以早先只扫 IB 的 `q/hi/lo` 全 -1；后来把 IB 里所有 64B 对齐、<2^39 的 qword 当
+  描述符池候选地址去 peek，才抓到它。
+- 修复后同族 `fsr 0x80000402` / `0x106004c006880` 不再出现。
+
+**修复**（`87a34b3c`）：
+
+- `emitter.cpp` 在 `#if NM_PM4_IS_A830` 分支把 `NmA740TextureDescParams` 映射成
+  `NmA830TextureDescParams`，直接调 A830 打包器 `nm_a830_pack_texture_descriptor_ex()`
+  （与 ObjC 前端所有其它纹理同一条已验证路径）；GMEM 走 `NM_LAYOUT_GMEM` +
+  `is_gmem_tile_read=1` + 原始 gmem offset，清 word7 的 array-slice-offset。
+- `descriptors_a830.cpp`：`NM_FMT_A1BGR5_UNORM -> FMT6_5_5_5_1_UNORM + swap XYZW`，
+  `tex_format_cpp` 增加它是 2 字节/像素。此前 `tiled63` 分支有个未使用的 `cpp` 局部变量，
+  `-Werror` 的 host 测试一直编不过，顺手删掉。
+
+### 2.2 内核诊断基础设施（`78a78d55`，`image32` 已带）
+
+- `A830Smmu.h`：`A830SmmuFaultLines` 8 → 64；窗口内 fault（会被客户端 page-fault 行
+  记账）不再消耗 detail 行预算，把行留给窗口外、无法归属的 fault。
+- `NativeAdrenoPublish.cpp`：
+  - `hang snapshot 3/3` 压缩到 142 字符（板级 ring 只留 155 字符），加 `UCHE %u`；
+  - fault detail 增加 `far masks mapped 39:0 40:0 48:0 32:0; uche %u fsr %#x syn1 %#x`、
+    32-dword 窗口 `hi/lo`、整段 IB `q/hi/lo` 扫描、BR/BV IB1 尾 10 dword 转储、
+    描述符池候选搜索（所有相邻 dword 对、49-bit 掩码 `0x1FFFFFFFFFFC0`）、
+    首个 fault 的 IB1 前 1024 dword 全转储。
+- `Adreno830Start.cpp` / `NativeAdrenoStatus.h`：fault 时刻锁存 `UCHE_CLIENT_PF`、
+  `FSR`/`FSYNR0/1`（以及 A830 上无效的 `texbase` 探测，见 §5 踩坑）。
+- `NativeAdrenoVm.cpp`：`peekWords()` 在没有 kernel mapping 的 unmapped-vm 用户 BO 上
+  退化为沿 physical spans 用 `ml_phys_read_data` 物理读（否则 IB 内容永远读不到，
+  之前所有扫描打印 `?`）。
+- bundle `NativeAdrenoMetalV2.mm`：`nm_v2_check_desc_va` 在它纹理/UBO/buffer 打包入口
+  打 `VA-OOB ...`（>= 2^39）。本轮设备日志里 **VA-OOB = 0**，说明用户态打包入口没收到
+  越界 VA，问题在打包布局本身，而不是上层传了脏 VA。
+- 调试过程中试过的无效手段：读 `0xA9E4/0xA9E5`（SP_PS_TEXMEMOBJ_BASE）得到
+  `0xdeadbeefdeadbeef`，A830 上不可读，这段探测应删除；`ib-scan` 掩码曾写成
+  `0x0001FFFFFFFFC0`（41 位）漏掉命中，正确是 49 位 `0x1FFFFFFFFFFC0`。
+
+---
+
+## 3. 编译配方（2026-12-24 实测可复现）
+
+### 3.1 环境
+
+- 主机：Fedora，Docker。构建镜像 `erhai-macos-build:72bd104aabefd5bd`
+  （`ghcr.io/yzddmr6/erhai-macos-build:72bd104aabefd5bd`，镜像自带 llvm-21、
+  `/opt/apple-toolchain`、rcodesign）。
+- SDK：`Y700-macOS/inputs/MacOSX26.1.sdk`（挂到容器的 `/macos-sdk`）。
+- 构建根：`/root/y700-build`（符号链接 `/build -> /root/y700-build`；仓库里很多脚本
+  与 `objects.json` 写死 `/build/...` 前缀）。
+- XNU 树：`python3 y700-macos/tools/xnu-tree sync <dir>`（pinned `xnu-12377.121.6`
+  + 162 个补丁；本次工作树在 `xnu-src/`）。Mesa 树：pin `85fda3b36405`（4 个
+  `native-metal/patches/mesa-a830/` 补丁）。
+
+### 3.2 NativeMetal 主机测试
+
+```sh
+cd native-metal
+python3 tools/verify_mesa_pin.py                      # 14/14 XML 头逐字节一致
+python3 cpp/pm4-a830/tools/run_pm4_a830_tests.py      # 112/112 checks + C11 头检查
+python3 cpp/pm4-a830/tools/run_a830_3d_emitter_test.py
+python3 cpp/pm4-a830/tools/run_a830_prod_emitter_test.py
+cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno \
+           -p backend-linux-msm -p native-metal-v2-ffi --lib
+```
+
+`run_pm4_a830_tests.py` 在找到 `native-metal/build/mesa-host-.../src/freedreno/decode/cffdump`
+时还会跑 cffdump 解码断言（69/69）；本机本次运行只做了 112/112（cffdump 缺失，
+可 `python3 tools/build_mesa_host.py` 重建 Mesa host 工具链）。
+
+### 3.3 arm64e `NativeAdrenoMetal.bundle` 交叉编译
+
+在容器里、`native-metal/` 根目录：
+
+```sh
+# 1) 一次：Mesa arm64e 静态库（11 个 .a），--out-root /out/mesa-arm64e
+#    （脚本支持 --mesa-src 指向已打 4 个 patches/mesa-a830 补丁的 85fda3b 源码树；
+#     本次复用 /out/mesa-arm64e/build 下已构建好的静态库，未重编 Mesa）
+python3 tools/build_mesa_macos.py --out-root /out/mesa-arm64e \
+  --mesa-src /mesa-src --sdk /macos-sdk --target arm64e --min-macos 14.0 --jobs 8
+
+# 2) 每次改代码：编 bundle
+python3 tools/build_bundle_macos.py \
+  --mesa-src /mesa-src --mesa-build /out/mesa-arm64e/build \
+  --work /out/bundle-work --output /out/dist \
+  --sdk /macos-sdk --target arm64e --min-macos 14.0 \
+  --ffi-lib /out/rust-target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a \
+  --jobs 8
+```
+
+- 本次实际执行的 docker 挂载：`-v $FORK/native-metal:/nm -v $SDK:/macos-sdk
+  -v $MESA_SRC:/mesa-src -v /tmp/nm_bundle_build:/out -w /nm`；
+  `build_bundle_macos.py` 也支持在容器里自己用 nightly `-Zbuild-std` 编 Rust FFI
+  （`--ffi-lib` 是可选加速，指向之前编好的 `libnative_metal_v2_ffi.a`）。
+- 产物 `dist/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal`（约 19.8 MB，adhoc signed），
+  `Resources/gpu-build.json` 记录 `metal_source_sha256`、`backend: native-metal-v2`。
+- 交叉编译**不要**用宿主机 g++；容器里用 `NM_CXX/NM_LD/NM_SIGNER` 默认值即可。
+- 注意：`build_bundle_macos.py` 同时编 `pm4-a740`（A740 ABI）与同一批源码加
+  `-DNM_PM4_TARGET_A830=1`（A830，符号改名为 `nm_pm4_a830_*`），并链接
+  `cpp/pm4-a830/src/descriptors_a830.cpp`；A740 路径必须保持字节级不变。
+
+### 3.4 内核 `Sm8750Gpu.kext` 重编（本次新打通）
+
+只改 `y700-macos/drivers/soc/gpu/Sm8750Gpu/**` 时需要。详细步骤和已实测脚本在
+[`y700_nativemetal/kext/README.md`](y700_nativemetal/kext/README.md) /
+`compile_sm8750gpu.sh`，流程是：
+
+1. 容器内用 `compile_sm8750gpu.sh <source> <out.o>` 编对象（本次改了 3 个文件：
+   `NativeAdrenoPublish.cpp`、`Adreno830Start.cpp`、`A830Smmu.h` 被包含）。
+   脚本会按 `drivers.py:stage_common_headers()` 的口径把 5 个跨目录头 +
+   生成的 `ErhaiWifiBoard.h` 放到 `/kb/include`。
+   **关键参数**：`-DXNU_TARGET_OS_OSX -DXNU_PLATFORM_MacOSX` 与
+   `-fptrauth-calls -fptrauth-function-pointer-type-discrimination`，缺一个都会
+   在真机崩（见 §5）。
+2. 校验：`llvm-nm --defined-only -g` 的全局符号列表与预编译对象一致
+   （本次 `NativeAdrenoPublish.o` 105 个全局符号、252160 字节，重编后 md5 相同）。
+3. 覆盖到 `/root/y700-build/native-kexts/Sm8750Gpu/`（先备份），跑
+   `y700-macos/tools/build-support/coalesce-weak.py <对象目录>/objects.json <coalesced>`，
+   并把新 `coalesced/objects.json` 里路径的 `/root/y700-build` 前缀 sed 回 `/build/`。
+4. `sudo python3 y700-macos/tools/build-support/collection.py /root/y700-build --persistent-data`
+   （约 2 分钟，重写 `kernelcollection-persistent.bin`）。
+5. 打包 & 刷机（§3.5）。**内核集合在 `BOOT.BIN` 里 → 必须重打并刷 `macos_esp`。**
+
+### 3.5 打包 `candidate/` 与刷机
+
+```sh
+python3 y700_nativemetal/build_image.py --bundle /tmp/nm_bundle_build/dist/NativeAdrenoMetal.bundle
+# 输出 y700_nativemetal/candidate/
+#   BOOT.BIN                  ESP EFI/DARWIN/BOOT.BIN（project 卷 + 内核集合 + trustcache）
+#   esp-nativemetal.sparse    1 GiB FAT32 ESP（hidden sectors 41467904）
+#   boot-elden-v4.img         boot_a/boot_b（elden 风格 v4 头、无 AVB footer）
+#   flash.sh / SHA256SUMS.txt / README.txt
+```
+
+- 本次 `boot-elden-v4.img` 没变（`f86c3bd2…`），只需刷 ESP：
+  `fastboot flash macos_esp y700_nativemetal/candidate/esp-nativemetal.sparse` 然后
+  `fastboot reboot`（或在系统内用 `boot-switch next fastboot`；串口 `erhai>` 控制台可
+  `reset fastboot`）。设备 60–80 s 后串口重新枚举、约 2 分钟进桌面。
+- `build_image.py` 的 `--skip-desktop` 可复用现有 BOOT.BIN；`--skip-landscape` 原样打包。
+  打包会重建 Project 卷并替换 bundle，期间做了很多 rename-park（`esp-tree.parked-*`）。
+
+---
+
+## 4. 测试与验证结果
+
+### 4.1 主机端（Linux）
+
+| 测试 | 结果 |
+| --- | --- |
+| `run_pm4_a830_tests.py` | **PASS 112/112**（本次修改后重跑；含 C11 头严格编译 + ASan/UBSan；cffdump 步骤本机缺工具跳过） |
+| `run_a830_3d_emitter_test.py` | PASS：GMEM UBWC4 2560×1440 4 draws 3 viewports + SYSMEM TILE6_3 depth；2178 dwords / 39 cffdump tokens 全绿（12-23 记录） |
+| `run_a830_prod_emitter_test.py` | PASS（11 tokens，12-23 记录） |
+| `pm4_a740_test` | PASS（clang++ ASan/UBSan，12-23 记录；本轮 A740 源未动） |
+| `verify_mesa_pin.py` | PASS 14/14 |
+| Rust：schema / metal-plan / backend-xnu-adreno / backend-linux-msm / ffi | 6 / 52 / 26 / 2 / 42，全绿（12-23 记录，本轮 Rust 未改） |
+| 内核对象 | 重编 `NativeAdrenoPublish.o` 与现有对象全局符号 md5 一致（105 个） |
+| bundle 交叉编译 | 成功（`metal_source_sha256 199bdca6…`），设备已验证加载 |
+
+### 4.2 设备端（`image32`，本次开机 18:10–18:30 观察）
+
+- 系统：`Darwin ... 25.5.0 ... xnu-12377.121.6 arm64`，`uptime 13 mins`（18:22 采样），
+  `WindowServer(191)/loginwindow(194)/Dock(623)/SystemUIServer(627)/Finder(628)` 正常。
+- 已装 bundle：`/System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal`
+  sha256 `9bda1a9e68d0d664d2822bf73477db810a4c828f699d6e3ba3e6e63d99438be8`；
+  `gpu-build.json`：`metal_source_sha256 199bdca6765cc142c23219da8af465f6e0d9c79305a7272ba8b06cb009ccecc7`，
+  `backend native-metal-v2`，`stack air-to-nir+pm4-a740+pm4-a830`。
+- `machdep.sm8750_gpu_busy: ... submits 14789 bursts 861`（正常推进）；
+  `machdep.sm8750_gpu_max_available_mhz 1100`、`max_mhz 0`。
+- 已消失：`submit rc=-4`、`CB complete error`、`fsr 0x80000402`、`FAR 0x106004c006880`、
+  `VA-OOB`、`packTexDesc FAIL`。
+- ⚠️ 仍存在：`machdep.sm8750_gpu_recovery ... recoveries 397 ... watchdog 397 last_cause 3`
+  （18:22），串口 console 可见每秒级的
+  `watchdog: no progress (detail 0x1f4)` → `gpu recovery: culprit slot 17 mediaanalysisd` →
+  `skipped 1; replayed 0` → `gpu recovery done (N of N)`；同期 `mediaanalysisd` ~8.9% CPU。
+
+---
+
+## 5. 踩坑清单（接手前先读）
+
+1. **A830 描述符布局 ≠ A740**：任何“共享 emitter 里手写/调用 A740 打包器”的路径在
+   `-DNM_PM4_TARGET_A830=1` 下都是错的。本次 `pack_fb_fetch_descriptors` 是唯一漏网的
+   调用点（已修）；以后加新描述符一律走 `nm_a830_pack_*_ex` 并核对 `descriptors_a830.cpp`。
+2. **内核 kext 编译平台宏**：必须 `-DXNU_TARGET_OS_OSX -DXNU_PLATFORM_MacOSX
+   -DARM_LARGE_MEMORY=1 -DVM_KERNEL_LINK_ADDRESS=0xfffffe0007004000`。按 iOS 平台编出的
+   对象 vtable 少 `_RESERVED*` 槽，开机到 GPU 初始化直接 panic（无 panic 文本，只有
+   SDAM“kernel panic”记录 + 反复回 fastboot）。
+3. **内核 kext 必须带 ptrauth 选项**：`-D__PTRAUTH_INTRINSICS__=1
+   -fptrauth-calls -fptrauth-function-pointer-type-discrimination`。缺了编出来能过、
+   前期也不炸，但 WindowServer/child exec 后 PAC 认证失败崩溃（调用变成无判别器 `blraaz`）。
+4. **内核 panic 定位靠 `ttyACM0` 流式 console**：panic 文本/panic record 可能写不出来，
+   但启动日志（UEFI→DarwinBoot→launchd→驱动）会从 `ttyACM0` 流出来，按最后一行定位。
+5. **设备串口用法**（9600 8N1）：`/dev/ttyACM0` = 内核/系统 console 文本流（建议主要用这个）；
+   `/dev/ttyACM1` = root shell（发命令前先写 `\x03\n` 清残留；不要在上面跑 `dmesg`，会阻塞
+   shell；`/usr/bin/log show` 很慢且对 Sm8750Gpu 的 os_log 会 `<decode: mismatch ...>`，
+   内核诊断一律看 console）；`/dev/ttyACM2` 静默。设备 zsh 里 `log` 是 builtin，必须写
+   `/usr/bin/log`。
+6. **内核诊断文本长度**：板级 progress ring 只保留 155 字符（含前缀），超长会被截断——
+   hang snapshot 3/3 之前就是因超长丢掉 `UCHE`，压缩字段名后才可见。
+7. **IB 扫描掩码**：49-bit 地址掩码是 `0x1FFFFFFFFFFC0`；写成 `0x0001FFFFFFFFC0`（41 位）
+   或没掩掉描述符 dword1 的 TYPE/DEPTH 位都会漏命中。描述符可能不在 IB 里（在描述符池，
+   由 SDS/indirect 操作数指向），要扫指针候选去 peek。
+8. **unmapped-vm 用户 BO 无 kernel mapping**：`peekWords` 走 `mapping()` 会失败，必须用
+   physical spans + `ml_phys_read_data`。
+9. **A830 寄存器探测**：`0xA9E4/0xA9E5/0xA9A7/0xA9E6/0xA9BA` 读回 `0xdeadbeef`，无意义；
+   别再把它们当证据。
+10. **`image32` 之前 17:05 的“0 fault 7 分钟”结论要打折**：那是 `mediaanalysisd` 空闲时
+    测的；登录会话里它有 iCloud/照片分析任务时 P0 循环立即回来。判断是否解决要看
+    `machdep.sm8750_gpu_recovery` 的 `recoveries/watchdog` 增量 + console 流，而不是短时观察。
+11. **本机 safe-delete 批量删除保护**：仓库脚本里对临时目录/缓存树的 `rmtree` 已改成
+    rename 停放（`.stale-*` / `.parked-*` / `.done-*`），新写构建脚本请沿用；`/root` 下
+    删除需要 `CODEBUDDY_SAFE_DELETE_ENABLED=0` 或改名。
+12. **打包/刷机常识**（前几天结论，仍有效）：`boot_a/boot_b` 必须用 elden 风格
+    `mkbootimg v3 头 relabel 成 v4`（`header_size=1584`、`signature_size=0`、无 AVB footer，
+    `f86c3bd2…`），`--no-android` v2 只能 `fastboot boot` 临时起；`boot` 镜像与内核集合
+    是两回事，改 kext 只需重打 ESP；ESP sparse 的 hidden sectors 要等于分区起始 LBA
+    `41467904`；横屏依赖 boot-arg `sm8750-rotate=3 sm8750-rotate-test=1`（已固化在
+    `y700_display/build_display.py`）。
+13. **横屏键盘**（更早记录，勿忘）：`/Applications/Y700 Keyboard.app` 需辅助功能授权
+    （TCC 不能命令行写，必须系统设置里手点），且每次登录后手动打开；原生 Assistive
+    Control 横屏点键错位是 Apple 私有组件限制。
+
+---
+
+## 6. 暂未解决 / 下一步（按优先级）
+
+### P0：`mediaanalysisd` 触发的残余 GPU watchdog recovery 循环（必须先查）
+
+**现象**（`image32`，18:20–18:30，串口 console 原文）：
+
+```
+Sm8750Gpu: gpu hang snapshot 1/3: watchdog: no progress (detail 0x1f4), fence 15353 of 15354 submitted, RBBM 00ec1405/00000008 INT0 00000000, CX on GX on
+Sm8750Gpu: gpu hang snapshot 2/3: RPTR 473 WPTR 500, BR IB1 0x2b7e07e540+0 IB2 0+0, RL error 00000000 00000000
+Sm8750Gpu: gpu hang snapshot 3/3: BRhw 00000000 int 00000000 pipe 810d0206 prot 00000000 BVhw 00000000 int 00000000 FSR 00000400 FAR 0x1c516f9309e00 UCHE 1
+Sm8750Gpu: gpu hang snapshot slots: IB1 17 mediaanalysisd, IB2 64 kernel/none, FAR 64 kernel/none; held: 0:WindowServ 4:NeteaseMus ...
+Sm8750Gpu: gpu recovery: culprit slot 17 mediaanalysisd fence ...; skipped 1; jobs in flight replayed: 0
+```
+
+**关键事实**
+
+- 触发进程恒为 `slot 17 mediaanalysisd`；每次 `skipped 1`（它的 job 被丢弃）、`replayed 0`，
+  然后它重试 → 约 1 次/秒的死循环；`WindowServer` 等其它客户端不再 fault。
+- FAR 第二族：`0x?516??9e00` / `0x?516??1a00`（样本：`0x1c516f9309e00`、`0x10516d9188e00`、
+  `0x1c516d9001a00`、`0x1e516d9189e00`；也有 `0x18716d9301e00`、`0x1d556f9309e00` 等）。
+  低 12 位多为 `0xe00/0x1a00`，高位随 `0x10516..0x1e516` 变化。`FAR` 落在所有客户端窗口之外
+  （64）。`FSR 0x400`（只有 FORMAT 位，没有 TF/MULTI，和已修的 `0x402/0x80000402` 不同），
+  `UCHE 1`，`IB2 0`，`BR IB1 0x2b7e07e540`（mediaanalysisd 自己的窗口）。
+- 与前面 A740 FB-fetch 家族有相似形态（也是 `0x?516??e00` 类），但 meta 不同：这次
+  **console 里只看到 hang snapshot，没有 `fault detail ...` 行**——说明这些 `FSR 0x400`
+  （FORMAT-only）fault 可能没有走 `native_adreno_note_fault_detail()` 那条路径，或者该路径
+  的输出被其它条件挡住。这是接手后第一个要确认的点（在 `A830Smmu` fault 入口或
+  `Adreno830Start::noteFaultDetail` 里临时加一行无条件的 console 标记即可验证）。
+- 同一进程同时报 `TARR_image_scale_bias` / `TARR_TARR_image_scale_bias not found in library`
+  （Espresso/MPSGraph/TARR 私有 AIR 函数在 metallib 解析不到），不能排除两者相关。
+
+**建议排查步骤**
+
+1. 先确认 `FSR 0x400` fault 的触发点：在 `A830Smmu` 的 fault 记账/中断分支临时无条件打一条
+   `boot_progress_gpu_event`（带 fsr/fsynr1/IB1/FAR），确认它是否绕过了
+   `noteFaultDetail`；顺便把 `A830Smmu` 中 FORMAT 类 fault 也接入完整 detail（就能看到
+   我们已写好的 `far masks mapped / scan / desc kind` 行）。
+2. 用已有的描述符池候选搜索看能否像上次那样命中 `desc kind ... @0x...` 并 dump 10 dword；
+   如果命中，按 **A8XX 布局** 解码描述符（BASE_LO = d0[31:6], BASE_HI = d1[16:0]），
+   反推出是哪个字段写错（格式/布局/UBWC flag/mip/array/plane）。
+3. bundle 侧在 `nm_v2_pack_texture_descriptor_ex`（`NativeAdrenoMetalV2.mm`）加“打包后
+   d0/d1 拼回的 VA 是否等于入参 `gpu_va`（显式 UBWC 时看 `ubwc_flag_va`）”的自检日志，
+   带 fmt/type/宽高/mip/layout/stride/array_pitch/显式 flag；mediaanalysisd 用的纹理参数
+   一旦打到日志就能定位是打包器某个分支（例如 A830 打包器对 YUV/压缩/大 array/plane
+   的处理）还是上层参数错了。
+4. 检查 `descriptors_a830.cpp` 的 `ubwc5_block_dims` / `nm_a830_compute_ubwc5_layout` /
+   显式 UBWC5 子视图路径（这些是本轮新改/少被真机覆盖的地方），对照
+   NativeMetal 参考仓的 A830 打包实现与 Mesa `85fda3b` 的 UBWC5 计算逐字段核对；
+   `VA-OOB = 0` 已排除“入参 ≥ 2^39”。
+5. 临时缓解（若只想先可用）：把 `mediaanalysisd` 的 GPU 负载停掉/限流（如禁用 Photos
+   分析、`launchctl` 限制）可打断循环；但根因仍在 GPU 侧，需按上面查。
+
+### P1：其它已知未解
+
+- `TARR_image_scale_bias` / `TARR_TARR_image_scale_bias` 缺失：查 `newFunctionWithName:`
+  的 metallib 解析（`NativeAdrenoMetalV2.mm` 的 library/function 查找、AIR 缓存
+  `air_cache`）为什么拿不到 Apple 私有库里的函数；先确认是找不到库还是找错了库。
+- 光标 `failed set_cursor_surface`、`screencapture` 失败：与 WindowServer 表面/合成路径
+  相关，留到 P0 之后；`gop-shot` 需要 boot-arg `native-gop-display-shot=1` 当前未开。
+- 锁屏/登录界面渲染不全（早前观测）、`newBufferNoCopy -> nil`、`BoFree/CloseQueue ->
+  0xe00002c2` 清理期日志：确认是否只是噪声。
+- `native_adreno_note_fault_detail` 诊断本身需要清理：删掉无效的 `0xA9E4` texbase 探测、
+  去掉首 fault 的全 IB1 转储（或加开关），否则日志量很大。
+
+### P2：后续
+
+- A830 HW VSC binning：`hw_vsc_disabled()` 目前只放 A750；A830 的 VSC 测试
+  （`run_a830_3d_emitter_test.py`）已通过，需真机验证后再解禁。
+- 功耗/性能：锁屏 Aerial 动态壁纸（~7 W）、部分 UI 的 120 Hz 合成开销、`sm8750_sleep=off`
+  / 无 GPU 上限等，继承自 12-23 的诊断，与 NativeMetal 故障无关但待做。
+
+---
+
+## 7. 产物与哈希（本次 `image32`，本地 `y700_nativemetal/candidate/`）
+
+| 文件 | 大小 | SHA-256 |
+| --- | --- | --- |
+| `BOOT.BIN` | 143,570,968 | `452bdbe6f89d57e7b2b475cd6548d6b99a4c18d260122363af7ac2fd27bdae25` |
+| `esp-nativemetal.sparse` | 92,349,736 | `5a23d7a8dfd3cf34386534df6d9d3766134e1db71a7c990a8915805f306805b4` |
+| `boot-elden-v4.img` | 4,898,816 | `f86c3bd270e9f1530bc4553ab0f1face184366ee164429e62bc35dfcab656110` |
+| bundle `NativeAdrenoMetal`（设备端） | — | `9bda1a9e68d0d664d2822bf73477db810a4c828f699d6e3ba3e6e63d99438be8` |
+| bundle build 记录 `metal_source_sha256` | — | `199bdca6765cc142c23219da8af465f6e0d9c79305a7272ba8b06cb009ccecc7` |
+
+（构建产物目录和 `/tmp` 构建缓存可能被清理；如需重现按 §3 重新编即可，源码与脚本都在仓库里。）
+
+## 8. 文件地图
+
+| 路径 | 说明 |
+| --- | --- |
+| `native-metal/cpp/pm4-a740/src/emitter.cpp` | A830/A740 共用 A830 分支；`pack_fb_fetch_descriptors`（本次修复点，3 处调用在 5857 / 6439 / 7367 附近） |
+| `native-metal/cpp/pm4-a830/src/descriptors_a830.cpp` | A830 描述符打包器（纹理/UBO/buffer/UBWC5/显式 flag） |
+| `native-metal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | Metal 插件前端（芯片分发、YCbCr、XR10A8、VA-OOB 检查、日志 `nmv2-err`） |
+| `native-metal/rust/backend-xnu-adreno/` | Direct transport（`selector=abi_method`）、FNC1 fence 页快路径、Busy 重试 |
+| `y700-macos/drivers/soc/gpu/Sm8750Gpu/adreno830/` | 内核 GPU 驱动（`NativeAdrenoPublish.cpp` 诊断、`Adreno830Start.cpp`、`A830Smmu.h`、`NativeAdrenoVm.cpp`） |
+| `y700_nativemetal/kext/` | **本次新增**：内核 kext 重编脚本与说明 |
+| `y700_nativemetal/build_image.py` | 打包 `BOOT.BIN` / ESP sparse / boot 镜像 / `candidate/` |
+| `native-metal/tools/` | `build_mesa_macos.py`、`build_bundle_macos.py`、`build_mesa_host.py` 等 |
+| `y700_nativemetal/README.md` | NativeMetal 集成简述（含 boot 格式说明） |

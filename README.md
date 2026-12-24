@@ -52,7 +52,8 @@
 - **只想使用横屏键盘**，可单独构建 [Y700 Keyboard](Y700Keyboard/README.md)，不需要重建系统。
 - **检查代码**，在 Linux 或 WSL 安装 Python 3.11+、Clang、GCC 和 G++，运行 `bash check.sh`。这组测试无需连接平板。
 - **研究完整移植**，先读 [构建说明](BUILD.md)。板级差异在 [板级配置](y700-macos/boards/erhai/)，入口按功能组合列在构建说明中。保留的 `erhai` 路径和名称来自上游。
-- **切换 NativeMetal 图形栈**，见 [NativeMetal 集成说明](y700_nativemetal/README.md) 与 [native-metal/](native-metal/)：用原生 `AIR -> NIR -> IR3 -> PM4` 替换 `metal2vulkan` + Turnip，arm64e `NativeAdrenoMetal.bundle` 由 GitHub Actions（`.github/workflows/native-metal.yml`）构建，`y700_nativemetal/build_image.py` 负责打包 `BOOT.BIN`、ESP sparse 和 elden-v4 格式的 `boot_a/boot_b` 镜像。
+- **切换 NativeMetal 图形栈**，见 [NativeMetal 集成说明](y700_nativemetal/README.md) 与 [native-metal/](native-metal/)：用原生 `AIR -> NIR -> IR3 -> PM4` 替换 `metal2vulkan` + Turnip，arm64e `NativeAdrenoMetal.bundle` 由 GitHub Actions（`.github/workflows/native-metal.yml`）或本机容器交叉编译构建，`y700_nativemetal/build_image.py` 负责打包 `BOOT.BIN`、ESP sparse 和 elden-v4 格式的 `boot_a/boot_b` 镜像。
+- **接手 NativeMetal A830 调试**，先读 [阶段总结与交接（2026-12-24）](HANDOFF.md)：当前状态、已修问题、编译配方（含内核 kext 重编 [`y700_nativemetal/kext/`](y700_nativemetal/kext/README.md)）、踩坑与未解决项。
 - **查看原始工程**，[y700-macos/](y700-macos/) 目录保留上游源码和本地适配。该目录中的安装说明针对原机型。
 
 ## 限制与调试环境

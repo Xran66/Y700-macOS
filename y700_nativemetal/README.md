@@ -26,6 +26,13 @@ NativeMetal stack (`native-metal/`):
 The same workflow also runs the host regression suite (schema + Mesa pin +
 Rust tests + pm4-a830 ASan/UBSan tests) on Ubuntu.
 
+On a Linux host the same bundle can be cross-compiled in the build container
+`ghcr.io/yzddmr6/erhai-macos-build:72bd104aabefd5bd`
+(`native-metal/tools/build_mesa_macos.py` then `build_bundle_macos.py` with the
+macOS SDK mounted at `/macos-sdk`); the exact commands used on 2026-12-24 are in
+[`../HANDOFF.md`](../HANDOFF.md) §3.3. Kernel-side `Sm8750Gpu` kext sources can
+also be recompiled locally — see [`kext/README.md`](kext/README.md).
+
 ## Package the flash set
 
 Download the `NativeAdrenoMetal-bundle` artifact and run:
