@@ -1258,3 +1258,10 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
 - 新的工作产物：`.work/r10-project-packed2.img`、`.work/r10-mesa-src-patched2.tar.gz`、`BOOT_BIN.r10fix5`、`macos_esp_r10fix5.img`（`ef3e6f77…`）。
 - 健康提醒：**这台设备在被验证时一直是 diag300 的 300 秒窗口**，每 ~5 分钟 recovery 一次；不要让它长期这样，
   要么换回 replay60 60 秒窗口（没修好但恢复快），要么继续找真根因。
+### 26.5 05 补丁版的持续观察（06:20–06:30）
+
+- 上机后：06:20 出现 recovery 1（fence 2101，culprit mediaanalysisd）之后，**06:22–06:31 一直只有 1 次**
+  （uptime 18 分钟时 recoveries 仍 1）。而 0019-only 版同一时间段是 13 分钟 2 次、24 分钟 4 次。
+  但这不是定论：mediaanalysisd 已空闲（`nmv2-pass-emit` 06:25 后只有 loginwindow 的，06:28 一次任务完成后又空闲），
+  **recovery 只在它提交 GPU 工作时才出现**。要看是否真的变好，需要等它再次进入 GPU 工作循环。
+- 注意 recoveries 的计数是单调的（重启才归零）；不同 bundle 之间不能直接比“累计恢复数”。
