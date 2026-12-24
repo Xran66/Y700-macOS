@@ -1200,3 +1200,61 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
   env 仍有 LOG_ALL_SUBMITS/DIAG_LOG/DUMP_CS_DIR/DIAG_MAX_KB/NM_V2_DISABLE_INLINE_COMMIT。
 - **重要**：CI 的 `native-metal-bundle` 这次被 **cancelled**（排队 15 分钟没有 xcode-27 runner）；
   因此 VM 本地编出的 bundle 是唯一产物。仓库里的改动（0005 patch + workflow 的 python3 软链）已推（`4678196`）。
+## 26. 2026-12-25 05:15–06:20：把修复 bundle 真正装上设备并验证——0019（+4 补丁）**没有解决**
+
+### 26.1 安装链路（打通了，可复用）
+
+1. 从 BOOT.BIN 的 seed 段解出 Project APFS 卷：`packed_ramdisk.split(seed)[1]` → 75,497,472 B。
+2. 在 macOS VM 上 `hdiutil attach -nobrowse -readwrite r10-project.img`（**要先 detach 只读挂载**，
+   或者直接以 readwrite attach）→ `/Volumes/Project` 可写。
+3. 替换 `/Volumes/Project/System/Library/Extensions/NativeAdrenoMetal.bundle`（binary、Info.plist、
+   _CodeSignature、gpu-build.json），detach。
+4. `packed_ramdisk.pack(project.img, project-packed.IMG)` → 新的 DBRDISK（约 28.93 MB）。
+5. 重建 BOOT.BIN：`struct 4I (kc,tree,seed,trust) + 1024 cmdline + kc + tree + seed(32B data seed + new project DBR) + trust`。
+   **seed 长度要写进头部**（第一次忘了→verify 失败）。trust 段：把旧 cdhash 20B 换成新 cdhash，
+   layer0 的 25 条按 hash 重新排序，重算 uuid（`uuid.uuid5(NAMESPACE_URL,"onepluspad-2pro-macos:"+sha256(raw))`）。
+   → 脚本 `.work/r10-build-boot-fix.py`（1 补丁版）与 `r10-build-boot-fix5.py`（5 补丁版）。
+6. ESP：用 `mtools` 从旧 ESP 复制，`mdel` + `mcopy` 新 BOOT.BIN 到 `::/EFI/DARWIN/BOOT.BIN`
+   （`wsl-r10-make-esp-fix.sh`/`-fix5.sh`）。
+7. 刷机：串口 `/opt/erhai/bin/boot-switch next fastboot` → fastboot `--set-active=b` → reboot → TWRP →
+   `adb push esp /tmp/...` → `dd if= of=/dev/block/sda17 bs=1M` → `sync` → 回读 sha；
+   然后 `adb reboot bootloader` → `fastboot --set-active=a` → `fastboot reboot` → 等 ~80 s。
+
+### 26.2 三次上机结果（diag300 内核，`sm8750-gpu-hang-ms=300000`）
+
+| bundle | 二进制 sha256 | 上机起 | recovery 1 | 结论 |
+|---|---|---|---|---|
+| 0019 only（4+0005）| `8884daa1…`（cdhash 425ccaf4…）| 05:44 | 05:52（8 分钟）→ 05:56 2 次 → 06:06 4 次 | **没解决** |
+| 0012+0014+0016+0018+0019 | `fad54d40…`（cdhash 0c6ed465…）| 06:12 | 06:20 | **没解决**（recovery 1，culprit mediaanalysisd，fence 2101）|
+
+- 两次都能证明 bundle 生效：设备 `shasum` 与 cdhash 与构建一致；`codesign` 与 trust 均对上；`sm8750-gpu-hang-ms=300000`。
+- recovery 1 的 console 详情（0019-only）：`watchdog: no progress detail 0x17d000007c5, fence 1989 of 1994 submitted,
+  RBBM 00ec1405/00000008 … RPTR 381 WPTR 676, BR IB1 0x14bccf0000+0 … culprit slot 4 mediaanalysisd fence 1990`；
+  5 补丁版：`detail 0x17d00000834, fence 2100 of 2105 … culprit slot 19 mediaanalysisd fence 2101`。
+  → 与之前完全同型：`watchdog: no progress`、RBBM bit22=1、CP 不走、culprit mediaanalysisd。
+- 之前（启用这些补丁）recovery 间隔 ~5 分钟；0019-only 测得 ~6 分钟一次（24 分钟 4 次）；5 补丁版 9 分钟 1 次。
+  **都没有消除**。注意每次重启/bundle 变化会换 shader 缓存/VA，卡点可能移动，这不一定说明变好。
+
+### 26.3 4 个额外补丁（已进 `/tmp/mesa-src`，已编进 lib）
+
+- `0012-ir3-Do-not-track-the-last-use-of-special-registers`：`track_last()` 用地址/谓词寄存器号索引 GPR 位图 → 栈越界写（**内存破坏**）→ 改 `is_reg_gpr()`。
+- `0014-...-compute-shader-its-own-gradients`：samgq 在 compute 上每 thread 的梯度。
+- `0016-ir3-Add-offsets-to-64-bit-bases-of-constant-loads`。
+- `0018-ir3-Take-a-compute-thread-s-lane-from-the-hardware`。
+- 0013/0017 不能直接打（`git apply --check` 失败，上下文不同）。
+- 重编：`r10-rebuild-mesa2.sh`（meson setup 重新）+ `r10-run-bundle.sh`；新 lib 1,201,192 B（旧 1,200,134 B），
+  5 补丁 bundle sha `fad54d40…`。
+- 目前 Mesa 源树 `/tmp/mesa-src` 含 4 个原补丁 + 0005(0019) + 0012/0014/0016/0018；仓库里只提交了 0005。
+
+### 26.4 结论与下一步
+
+- **0019 不是根因**（或其单独不够）。0012（栈越界写）/0014/0016/0018 也不够——**5 个补丁一起上仍挂**。
+- 下一步候选：上游还有 0013（tu Fail the compile）、0017（64-bit phis）打了会失败（需手动 rebase）；
+  或换思路：**把 “hang 的 shader 禁用” 的临时缓解**（例如 mediaanalysisd 的 MPSGraph 走 CPU/禁用 GPU），
+  或**用上游最新的 Mesa（41040220，其 y700 全量补丁已含）整体编译**替代 pin 85fda3b（大工程）。
+- 当前设备（06:20）：5 补丁 bundle 运行中，recoveries 1，diag300 内核，mediaanalysisd pid 700，屏幕锁屏。
+- **回退**：0019-only 的 ESP = `macos_esp_r10fix.img`（`c0580457…`）；原 diag300 = `macos_esp_diag300.img`（`57aff82c…`）；
+  原 replay60 = `macos_esp_replay60.img`（`053e8a89…`）。对应 BOOT_BIN.* 也都在 `.work/backup/`。
+- 新的工作产物：`.work/r10-project-packed2.img`、`.work/r10-mesa-src-patched2.tar.gz`、`BOOT_BIN.r10fix5`、`macos_esp_r10fix5.img`（`ef3e6f77…`）。
+- 健康提醒：**这台设备在被验证时一直是 diag300 的 300 秒窗口**，每 ~5 分钟 recovery 一次；不要让它长期这样，
+  要么换回 replay60 60 秒窗口（没修好但恢复快），要么继续找真根因。
