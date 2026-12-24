@@ -475,3 +475,64 @@ after half a second.” fork 没有带上这项修复，于是每秒“杀 job �
 已排除的捷径：`nvram boot-args=...` 不会影响 `kern.bootargs`（XNU 的 boot-args 由 DarwinBoot 的命令行 +
 设备树 `/chosen/erhai-boot-args` 合并，见 `boot/darwin/DarwinLoader.c:404-405` 与 `bsd/kern/kern_sysctl.c:2380`）；
 macOS 侧也没有 `sm8750-gpu-hang-ms` 的 sysctl，所以阈值实验必须先重编并刷写 kext 集合。
+
+## 10. 首次重链接上机、回退与社区仓库评估（2026-12-24 22:40）
+
+### 10.1 怎么重编并上机的（已实测）
+
+- 构建根：`~/y700/build-root` = 上游 v0.14.0 `erhai-prebuilt-kernel.tar.zst` 解包 + Apple
+  `desktop_collection.bin`（ranges 从 Apple CDN 取 `kernelcache.release.mac17j`，sha256 `7e467fe7…`）。
+- Apple clang 21（虚拟机 macOS 26.7.4 + Xcode 26.5、MacOSX26.5 SDK、Python 3.13）按
+  `compile_sm8750gpu.sh` 全量重编了 **55 个 Sm8750Gpu 对象**。`.c` 必须用 `clang`（C 配方），
+  `.cpp` 用 `clang++`；Apple clang 21 会为 `_native_adreno_note_fault_detail` 的大栈帧生成
+  `___chkstk_darwin`，Windows/Linux clang 不会——需用 `-fno-stack-check` 重编那一对象（`-mno-stack-arg-probe` 在 Darwin 被拒绝）。
+- `coalesce-weak.py` → `collection.py --persistent-data` 在 Linux 上 18 s 跑通；新
+  `kernelcollection-persistent.bin` sha256 `43ae405e…`（114,442,240 B）。把它替换进设备原
+  `BOOT.BIN` 的 `kc` 字段（BOOT.BIN 布局：`16 B + 1024 B cmdline + [u32 kc][u32 tree][u32 seed][u32 trust]`，
+  后三者保持不变）得到 `BOOT.BIN` sha256 `2f9abf0f…`，再只替换 ESP 里的 `EFI/DARWIN/BOOT.BIN`。
+- TWRP（刷 `boot_b`、`--set-active=b`、`reboot recovery`，adb root）是读/写 UFS 的唯一途径；
+  macOS 下只有内存盘可见。TWRP 里 `dd` 读 `sda17=macos_esp`（1 GiB）→ 拉回主机 → mcopy 改 BOOT.BIN →
+  push 回去 dd 写回并读回校验。切换回 `--set-active=a` + `fastboot reboot` 进 macOS。
+- **注意**：在 PowerShell 里写 `adb shell '... "..." ...'` 的引号会被吞，远端 `>` 会变成重定向写入！
+  这次误写坏了 `sda17/18/19` 的开头（ESP 引导扇区 31 B、`SHNGDATA` 存储头 27 B、boot-guard slot 0 33 B），
+  已用备份恢复并逐字节验证：ESP 前 31 B 取自 FAT32 备份引导扇区（sector 6）；macOS 头用
+  `system_disk.store_header(pages=17038592,present=5471471)` 重建（CRC 与 ext CRC 均吻合，且只差前 27 B）；
+  nvram slot 0 清零、有效 slot 1（seq 248）保留。**以后一律把设备脚本写成文件用 `adb push` + `sh` 跑。**
+
+### 10.2 上机结果：watchdog 修好了，但新集合丢了设备专属内容（已回退）
+
+- busy-aware 修复生效：`recoveries` 从旧内核每秒一次 → 新内核最初 1 次/分多，间隔约 10 s；detail 变成
+  `0x2710`（fence watchdog 10 s busy 超时）与 `rptr<<32|fence`（recovery watchdog）。用
+  `sm8750-gpu-hang-ms=60000` 的 boot-arg 实验（加在 BOOT.BIN 的 cmdline 中，确认 `kern.bootargs` 里有）
+  后：6–12 分钟采样 `recoveries` 停在 1。说明 mediaanalysisd 的 dispatch 是合法长 dispatch（>10 s），
+  10 s 的 busy 窗口对这台设备不够——**默认 active 内核不要用 60 s，这只是诊断**。
+- **但该新集合丢失了 Y700 专属内容**（三条症状都由此而来）：用上游预编译对象重组内核集合没有带上 fork 的
+  Y700 二进制补丁与 4 个专属驱动。实测对比：设备原 `image32` 的 KC 有 108 个 entry，我的新 KC 只有 104 个——
+  缺 `org.erhai.driver.ErhaiAudio`、`ErhaiAudioOutput`、`Backlight`、`Sm8750Dpu`；另有 28 个对象字节不同。
+  - 蓝牙：`Sm8750Bluetooth.o` 预编译对象被 `patch_y700_gpu_bt.py` 把 3 处 `gngb` 改成 `brhb`（Y700 固件名
+    `brhbtfw20.mbn`/`brhbtnv20.*`），用源码重编后变成 `gngbtfw20.mbn not on the partition` →
+    `FAILED at stage 401`。console 原文可证。
+  - 旋转/横屏：`y700_display/build_display.py` 对 DPU 对象做了 TB322FU 面板 1904×3040 的一堆常量补丁并加入
+    `Sm8750Dpu` 专属对象；重链接集合里没有它 → 横屏退化。
+  - 息屏背光常亮：`y700_av/build.py` 对 `ErhaiBacklight`/`NativeGopDisplay` 做过 AW99706 及 `y700-bl` 的补丁；
+    新集合缺 `Backlight` 驱动 → 息屏黑屏但背光不灭。
+- 已把 ESP 刷回修复后的原始 `BOOT.BIN`（`452bdbe6…` 对应 image32；镜像 `macos_esp_fixedcopy.img` sha256
+  `1a2a901d…`，读回一致），设备回到原 `image32` 内核：蓝牙 H4 活动恢复增长（回退后 console 的
+  `bt-path1: H4 stats … completions 91 … LE-reports …` 在涨）。**结论：上机修复未合入**；
+  `1fcae1b` 的源码仍在 main。待办：把下面“正确重建”做完再刷。
+- 重链接还要用的输入：编译后对象的 `coalesced/objects.json` 路径要同时修正
+  `/coalesced-new/`→`/coalesced/` 和 `/home/...`→`/build/`，否则 kc_native 找不到对象。
+
+### 10.3 两个社区仓库（2026-12-24 22:35 克隆，WSL ~）
+
+- `https://github.com/miaoyu114514-coder/Y700-macOS`：只有 3 个提交（`917f843`/`b938cc8`/`e1020c3`），
+  均是我们 fork 的**祖先**（已包含），没有新内容。README 是旧版 Y700 移植说明。
+- `https://github.com/chenyuhao0628/legion-y700-gen4-macos`：独立重构，基于上游 **v0.15.0 TurnipMetal**
+  （c5dee36），不是 NativeMetal；`patches/v0.15.0-elden/` 8 个补丁、138 个文件（118 drivers），另有 48 条
+  `config/pitfall_registry.toml` 踩坑记录、`tools/Elden*` 用户态、`scripts/builder/*` 构建脚本。它覆盖
+  **TF 卡（SDCC2）、双麦、自动旋转/传感器、AP501U 手写笔、前后摄像头、屏背光 AW99706/息屏、触控性能、
+  Wi-Fi/BT WCN7861 补丁、GPU LLCC、锁屏分辨率同步** 等 —— 这些是我们 fork 没有的，用户要求做
+  **全量评估后择优并入**（不是直接套 v0.15.0，两条线已分叉）。
+- 下一步：逐个 pitfall/patch 评估（高价值：背光息屏、旋转恢复、蓝牙键盘、TF 卡、传感器、触控、相机），
+  先确认哪些能落到我们的 v0.14.0 + NativeMetal 线；合并时保留签名/许可证（BSD-2-Clause-Patent，
+  作者 chenyuhao0628 and contributors，来源于 onepluspad-2pro-macos）。
