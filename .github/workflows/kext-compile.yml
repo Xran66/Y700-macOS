@@ -23,8 +23,8 @@ jobs:
           sw_vers
           xcodebuild -version
           xcodebuild -showsdks
-          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
-          ls "$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Versions/A/Headers" | head -10
+          echo "macOS SDK: $(xcrun --sdk macosx --show-sdk-path)"
+          ls "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Versions/A/Headers" | head -10
           python3 --version
       - name: Sync pinned XNU headers
         run: |
@@ -34,7 +34,7 @@ jobs:
           set -euo pipefail
           export REPO="$GITHUB_WORKSPACE/y700-macos"
           export XNU="$RUNNER_TEMP/xnu-src"
-          export SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export SDK="$(xcrun --sdk macosx --show-sdk-path)"
           export CC="$(xcrun -find clang++)"
           export KB="$RUNNER_TEMP/kb"
           mkdir -p "$RUNNER_TEMP/kext-out"
