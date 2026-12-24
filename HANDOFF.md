@@ -576,3 +576,76 @@ macOS 侧也没有 `sm8750-gpu-hang-ms` 的 sysctl，所以阈值实验必须先
   （`macos_esp_orig60.img`，sha256 `56adc553…`）；`recoveries 1 watchdog 1`，从 22:58:19 起未再增长；
   `sm8750-bt=1 sm8750-rotate=3`、蓝牙 H4 正常，屏幕已解锁到 xran 桌面。**不是** `1fcae1b` 的重编内核。
   屏幕锁屏可由 HID 注入解锁；蓝牙键盘仍需物理验证（H4 统计与 `Erhai USB Keyboard` 在 ioreg 中存在）。
+## 11. 2026-12-25 凌晨：完整 Y700 覆盖层重放成功（108 条目），watchdog 修复首次正确上机
+
+### 11.1 从 vendor 取回本地固件输入（TWRP，slot b）
+
+`/vendor` 在 TWRP 里只是 stub；真正的 vendor 是动态分区 `device-mapper` 的 `vendor_b -> dm-5`，
+用 `mount -t erofs -o ro /dev/block/mapper/vendor_b /tmp/vendormnt`（erofs 失败后走 ext4 也可）即可。
+从 `/tmp/vendormnt` 复制到 `/tmp/stage/r2` 再 `adb pull`：
+
+| 文件 | 来源 | 大小 | sha256 |
+| --- | --- | ---: | --- |
+| `stock.acf` | `firmware/aw882xx_acf.bin` | 1792 | `9f2a14b4148c7dc4bc54f3a38d859a4939101e0e32387a626d62237b88074bb4` |
+| `stock.acdb` | `etc/acdbdata/sun_qrd_sku2/QRD_sun_sku2_acdb_cal.acdb` | 3377888 | `d52ed593a809c9f1d849e96c4fe89305d3685fb0b0813228c4559d8fc3df6989` |
+| `gen80000_zap.mbn` | `firmware/gen80000_zap.mbn` | 12088 | `d6744493378606b66213c5a2b962e42f9f799068fa7ff6ad77a335de2414add2` |
+| `novatek_ts_csot_3k_fw.bin` | `/vendor/firmware/`（stub 里也有） | 253952 | `413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc` |
+
+主机存档 `.work/backup/vendor-r2/`；WSL `/root/y700-av/stock.{acf,acdb}`，
+`/root/y700-replay/backups/{touch_fw,gpu_fw}/`。ACF 摘要正是 `y700_av/build.py` 的 pin。
+（只用于本机重建，不要把这些固件提交。）
+
+### 11.2 重放顺序（WSL，sudo；`/root/y700-replay` 是 fork 副本，避开工作区 git）
+
+1. 基线 `/root/y700-build` = `~/y700/build-root.baseline-orig` 的 Y700 未补丁对象 + 我们重编的
+   `Sm8750Gpu`（55 个对象，含 watchdog 改动；ZAP 摘要已是 Y700 值）。`~/y700/build-root` 里
+   之前坏掉的状态只改了 Sm8750Gpu，所以直接把 baseline 复制成 /root/y700-build 再覆盖 55 个 GPU 对象也行；
+   这次是 `cp -a ~/y700/build-root /root/y700-build`（diff 只有 Sm8750Gpu）。
+2. `cd /root/y700-replay && Y700_ACF=... Y700_ACDB=... python3 -B patch_y700_touch.py`
+   （成功：`Nt36536.o` 变为 `5db8b81e…`，ADSP 0x2ce4 → 0x3a80000）。
+   `python3 -B patch_y700_gpu_bt.py`（VendorFirmware 已是 Y700 ZAP 摘要、已跳过；
+   `Sm8750Bluetooth.o` 的 3× `gngb` → `brhb` 成功，sha 变为 `29dced28…`）。
+   注意：这两个脚本写死 `/root/y700-build` 与 `/root/y700-replay/backups`。
+3. `y700_dual/overlay.py` + `test.py` + `collection.py /root/y700-combined --persistent-data`
+   得到 104 条目 combined 基线（PPM 9223 checks、dual 3786 checks 全过）。
+4. 输入层：把 upstream-boot 归档的 `boot-inputs/*`、`erhai-esp.fd` 放到 `/root/y700-combined/`，
+   用驱动脚本 import `y700_input/build_input.py`（它把 `y700_display` 加入 sys.path），
+   `sys.argv=['…/build_input.py','--check']`，调 `display.build(build_input.buttons, …)`：
+   会做 `av.stage(); av.lamps(); av.audio(False); specialize(); buttons()`，然后 `--check` 提前返回。
+   之后把 `collection.MODULES` 在 `ErhaiAdsp` 后插入
+   `['ErhaiAudio','ErhaiAudioOutput','ErhaiBacklight','Sm8750Dpu']`，`sys.argv=[collection.py, '/root/y700-display/build', '--persistent-data']`。
+   输出 **108 entries / 441 private segments**。这就是原版 image32 的层：**不含** power/native/refresh/sdhc
+   （原版 KC 也没有 Y700Power/Y700Sdhc/Y700Refresh 标记，cmdline 只有 `yg=1 … yf=4 yl=1 ys=0`，
+   ADT 树里 `y7bl`；`Y700BL:/Y700DPU:/Y700Amp:/Y700 UCSI: mux` 都在）。
+
+### 11.3 校验与产物
+
+- 新 KC `/root/y700-display/build/kernelcollection-persistent.bin`，sha256
+  **`851144d6f0229b882c4c566f8db7e31a39106fd6849df92c78df4be11a561646`**，114442240 B，**108 条目**，
+  与原版 image32 的 108 条目逐名一致（无缺无多）；字符串核对：`brhbtfw20`×1（无 `gngbtfw20`）、
+  `Y700BL:`×4、`Y700DPU:`×1、`Y700Amp:`×9、`Y700 UCSI: mux`×2、`y7bl`×2。
+- 与原版 KC 内容不同的 kext 共 11 个：`Backlight`、`ErhaiAudio`、`ErhaiAudioOutput`、`ErhaiPower`、
+  `ErhaiTouch`、`Sm8750Dpu`、`Sm8750Gpu`、`Sm8750Thermal`、`Sm8750UsbHost`、`Sm8750Wifi`、`SoftwareAES`。
+  其中 GPU 是我们重编对象（watchdog 改动）造成的预期差异；其余多为 WSL clang 18 重编后代码尺寸/布局差异
+  （原版很多对象是 clang 21 构建），**尚未逐项解释**，故还不能说完全等价。
+- `BOOT_BIN.replay60` sha256 **`222a973af99eb65112df8be32ab7ea350d4647ac4e348c5976cba56285263dfe`**，
+  143570976 B：原版 BOOT.BIN 的 kc 字段换成 108 条目新 KC + 在 cmdline 追加 `sm8750-gpu-hang-ms=60000`
+  （原 883 B → 908 B）。`macos_esp_replay60.img` sha256 **`053e8a895fad3a77c8aa2bb63240839e8196b39a4ab932c33002f4d4617b5898`**
+  （mdel/mcopy 进修复过的原 ESP，回读 BOOT 一致），TWRP 写 sda17 后读回一致。
+- 同 KC 不带 hang 参数的变体：`BOOT_BIN.replay` sha256
+  `bd267fb5cb95f01391cb872b2c9ae14d82041b22ce49867b2413152960687d12`（cmdline 883 B），
+  `macos_esp_replay_default.img` sha256 `8c26ab725c5fe7d1be41719db4d195cfa26e7461b862c7b19b8250e016f433bf`（**尚未上机**）。
+
+### 11.4 上机结果（slot a，原版 cmdline + 60 s）
+
+00:31 启动（重放版 KC + `sm8750-gpu-hang-ms=60000`）。`recoveries`：0 → 00:33:11 变 1 → 00:46:29
+变 2 → 00:48:31 为 4 → 00:53:56 为 9（uptime ~23 min）；平均值约 **0.4 次/分**。
+对比：原始 image32 同一 60 s 参数下 50 分钟从 1 涨到 37（约 **0.74 次/分**）。
+console 里仍出现 `gpu hang snapshot 1/3: watchdog: no progress (detail <rptr><32>|fence>)`，
+`gpu recovery: culprit slot 4 mediaanalysisd`，`RBBM 00ec1405`（bit22 GPU busy 置位）。
+这说明 watchdog 源码修复 + 60 s 上机后 **总线复活率减半但恢复仍反复**；
+`mediaanalysisd` 那个 dispatch 的真实根因（不是超时窗口）还没解决。
+**P0 仍未解决。** 当前设备上就是这个 `replay60` 镜像（boot-args 含 hang-ms=60000）。
+蓝牙 H4 统计正常增长（`bt-path1 H4 stats … completions 94 …`），`bluetoothd` 运行、
+控制器地址可见；`sm8750-rotated` 进程在跑。仍待逐项验证：外接蓝牙键盘配对、横竖屏、
+息屏后背光（这些只能靠人工/物理侧看）。注意设备重启后屏幕可能再次锁定，用 HID 注入（§10.5）可解锁。
