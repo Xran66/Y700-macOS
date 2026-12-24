@@ -1390,3 +1390,52 @@ workgroup 内的 wave 就无法同时驻留 → barrier 永远等不齐。Mesa �
   `c9008e26`(private memory 布局)、`133f2910`(private memory 指针)、`8621e4d7`(simdgroups 行填充) 等 driver 改动可看）。
 - 也可以从 §28 的反汇编继续：153 指令 shader 的 8 个 bar.g 之间各有 ~300 条指令、64 stl+64 ldl；
   检查这些 `stl/ldl` 的偏移量（`l[r0.w]` 等）是否可能超过 shared 窗口（shared=0 时硬件窗口多大？）
+## 30. 2026-12-25 07:30–07:55：**更正 §28/§29 的提交归属错误** + 锁定真正的嫌疑 shader 集合
+
+### 30.1 错误与更正（重要！）
+
+- 之前（§28.3、§29.3）把 `CS-DISPATCH` 行按“`submit #N` 之后的行属于 submit N”读，**错**。
+  代码事实：`CS-DISPATCH` 在 `dispatchThreadgroups`（**encode 期**）打印（`_dispatchCompute`，L35418），
+  `PRE-SUBMIT #N` 在 commit 期打印（L27554）。所以日志顺序是
+  `submit #N-1 → CS-DISPATCH×k → PRE-SUBMIT #N → submit #N`。
+  → **`submit #N` 之后紧跟的 CS-DISPATCH 块属于 submit #N+1**（`r14-regroup.py` 的 `cur+1` 分组才对）。
+- 由此：r8 的第一次挂死是 **submit #11**（99 dispatch，fence 6271）、第二次是 **submit #26**（fence 6287）。
+  `0x3b3cc12f00`（instrlen 65）**不是“成功跑过的对照组”**，它只出现在两次挂死提交里。
+  **§29.3 “对照组确证 shared=0 正常”那条撤回**（`0x3b3cc12f00` 是挂死嫌疑之一，不是成功案例）。
+- 佐证：块的 CS-DISPATCH 行数常与 `PRE-SUBMIT #N` 的 dispatches 不一致（#4 是 163 行 vs 83），
+  因为 inline commit 会把多个 CB 合并成一个 submit（`item->_diagDispatchCount += candDispatches`，L25014）。
+
+### 30.2 真正的嫌疑集合（r8，pid 3201）
+
+按正确归组，比较「成功提交 4–10 的 shader 集合」与「挂死提交 11（#26 同样）」：
+
+- 成功提交 4–10 共出现 45 个不同 shader VA；挂死 #11 有 22 个 VA，其中 **12 个从未在任何成功提交出现过**：
+  - `0x3b3cbff900` reduce_stitched (instrlen 99, tpg 4,128,1, regs13, pvt0)
+  - `0x3b3cc06d00` reduce_stitched (106, 4,128,1, regs16, pvt0)
+  - `0x3b3cc0f000` reduce_stitched (114, 4,128,1, regs16, pvt0)
+  - `0x3b3cc12f00` ndArrayIdentityTranspose (65, 64,4,1, regs12)
+  - `0x3b3cc1ae00` ndArrayLUTGEMV_xReduce (39, 64,1,1)
+  - `0x3b3cc0a200` ndArrayIdentity (16, 64,4,1)
+  - `0x3b3cc15200` / `0x3b3cc1c200` reduce_multiple_passes_axes_add (19, 256,1,1)
+  - `0x3b3cc17c00` ndArrayIdentity (4), `0x3b3cc17f00` (3), `0x3b3cc1ec00` (4), `0x3b3cc15000` (3)
+- 其中 9 个在挂死 #11 和 #26 都出现（上表除 3 个 reduce_stitched 外的 9 个）；3 个 reduce_stitched 变体第二次换了一批
+  （85/93/101 代替 99/106/114）。
+- 这 12 个**全部是 TPG 特化（CS-TPG-SPEC）产出的变体**（例如 `instr=120->99`、`131->106`、`138->114`、`9->65`、`90->39`），
+  且 **5 个是在 submit #10 成功之后、submit #11 之前才生成**（日志 L1553..1636）。
+  更早的 TPG 特化变体（63/100/107/113/120/125/131/147 等）是在**成功的**提交里跑过的
+  → **“TPG 特化”本身没问题，是某几个特定变体有问题**。
+- 通过对 12 个嫌疑的反汇编（x86_64 ir3-disasm）：
+  - 全部 **无回边（无循环）**；3 个 reduce_stitched 各有 2 个 bar.g、5 stl + 6 ldl；
+    IdentityTranspose 65 有 2 bar.g、16 stl+16 ldl；15200/1c200 有 3 bar.g；1ae00 有 1 bar.g + 大量 shfl.rdown。
+  - 5 个 pvt=0 的变体里 **没有 ldp/stp**（私有内存指令），所以 pvt→0 本身自洽。
+- 结论：嫌疑从“单一 153-instr shader”改为「**TPG 特化变体集合**（12 个）」。
+  下一步：对这批变体做 CFG/subgroup 检查（尤其 `bar.g` 位置、`shfl.rdown` 的 lane 语义、warp 边界的 divergence），
+  或临时加 `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1`（和 NM_V2_SMALL_TPG_SPEC=0）做对照重测——
+  但先前 §16/17 已试过 TPG 关且变卡在 83-dispatch，所以这次要抓的是**特化后的具体变体**。
+
+### 30.3 本轮取回的文件（主机）
+
+- 12 个嫌疑的 ir3 + 反汇编：`.work/r14-sh_<va>.ir3`、`.work/r14-sh_<va>.disasm.txt`
+  （`3b3cbff900, 3b3cc06d00, 3b3cc0f000, 3b3cc12f00, 3b3cc1ae00, 3b3cc0a200, 3b3cc15200, 3b3cc1c200, 3b3cc17c00, 3b3cc17f00, 3b3cc1ec00, 3b3cc15000`）。
+- 分析脚本：`.work/r14-regroup.py`、`r14-order11.py`、`r14-newshaders.py`、`r14-tpgspec-map.py`、`r14-suspects-loops.py`。
+- 设备：7 补丁 bundle，diag300，up ~47 min recoveries 8，无调试 env（nm-cs 仍是 r8 的旧 dump，可继续取）。
