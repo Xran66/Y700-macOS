@@ -1012,3 +1012,24 @@ AIR 控制流优化（§19/20）、以及“全进程一大轮 submit”（§15�
 - 设备（04:00）：recoveries 22，diag300（hang-ms=300000），mediaanalysisd pid 5340，
   env：LOG_ALL_SUBMITS=1、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、**NATIVE_METAL_CS_MAX_PER_CB=50**；
   NM_AIR_*、CS_TILED、TPG_SPEC 已 unset。屏幕锁屏。
+## 22. 2026-12-25 04:01–04:08：inline commit 关闭（第四组）——又卡在 99-dispatch（fence 6509）
+
+- 04:01 撤销 `NATIVE_METAL_CS_MAX_PER_CB`，设 **`NM_V2_DISABLE_INLINE_COMMIT=1`**（`NativeAdrenoMetalV2.mm:28612`，
+  关闭“同队列多个 CB 在 commit 时合并成一批”的 inline commit 路径）→ kickstart → pid 5794（ps eww 确认继承）。
+  先有 recovery 23（04:05，fence 6478）是旧 pid 5340 遗留的在途提交。
+- 04:07 pid 5794 提交：`#1…#9` 的成功序列同 §15（83→101→…→86），**`#10` 99 dispatch → fence 6509 rc=0** →
+  `#11` (2) / `#12` (0) 立刻 `rc=-2 / kIOReturnBusy`（恢复窗口）。
+- 结论：inline commit 关闭也不修；卡点还是 99-dispatch 提交。截至 §22 已证伪的开关清单：
+  TPG 特化、CS tiled、AIR 控制流优化、CS_MAX_PER_CB 截断、inline commit（外加 §12 超时窗口）。
+- **残留线索**：§21 的卡死 submit #82 里有一个异常大的 shader
+  `ndArrayIdentityTranspose shader_va=0x3b3e418300 ir3_bytes=19584 instrlen=153 regs=27/0 shared=0 pvt=0/0 thrsz=0
+  flags=0x7f uboMask=0x20800000 rwBuf=0x2`，grid=(3,3,1) tpg=(64,4,1)（`nm-cs/sh_3b3e418300.txt` 可读）。
+  另外 `ndArrayLUT_dequantize` (0x3b3e40ff00, instrlen 20)、`ndArrayConvolution2D` (0x3b3e41d000, instrlen 43) 等新 VA 也在其中。
+  下一步可先对照这几个大 shader 的 `.ir3` 与更早成功轮次的同功能 shader（如 0x3b3cc12f00 的 IdentityTranspose instrlen 65），
+  看是否有异常（例如 control flow 的 divergence/loop 结构）。
+
+### 22.1 当前状态（04:08）
+
+- recoveries 23（04:05 的 6478；fence 6509 的 recovery 24 预计 04:12 左右），diag300（hang-ms=300000），
+  mediaanalysisd **pid 5794**，env：LOG_ALL_SUBMITS、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、`NM_V2_DISABLE_INLINE_COMMIT=1`
+  （CS_MAX_PER_CB、NM_AIR_*、CS_TILED、TPG_SPEC 已 unset）。屏幕锁屏。
