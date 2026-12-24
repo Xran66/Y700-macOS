@@ -654,3 +654,40 @@ console 里仍出现 `gpu hang snapshot 1/3: watchdog: no progress (detail <rptr
 蓝牙 H4 统计正常增长（`bt-path1 H4 stats … completions 94 …`），`bluetoothd` 运行、
 控制器地址可见；`sm8750-rotated` 进程在跑。仍待逐项验证：外接蓝牙键盘配对、横竖屏、
 息屏后背光（这些只能靠人工/物理侧看）。注意设备重启后屏幕可能再次锁定，用 HID 注入（§10.5）可解锁。
+## 12. 2026-12-25 凌晨：300 s 窗口诊断——否掉“只是超时太短”的假设
+
+### 12.1 做了什么
+
+- 在 macOS VM（SSH 127.0.0.1:2222，`~/y700-work/repo`）把
+  `drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp:535` 的 hang-ms 钳制从
+  `ms > 60000 ? 60000 : ms` 改成 `ms > 600000 ? 600000 : ms`（只改这一个，idleMs 的 60000 不动），
+  `compile_sm8750gpu.sh` 单编 `Sm8750Gpu.o` 成功：sha256 `66e3eba2ca4418abc3ce4b98d46a381366d2b6035aa759fc3298cded3d6116c7`（170544 B）。
+- 取回主机 `.work/vm-kext-all/Sm8750Gpu.diag300.o`，在 WSL 覆盖
+  `/root/y700-display/build/native-kexts/Sm8750Gpu/{Sm8750Gpu.o,coalesced/Sm8750Gpu.o}`
+  （旧文件留 `.replay60`），按 §11.2 的 108 模块表重链接：
+  KC sha256 **`b82315854e06a1b58cdc28857a8a112dc2cb8ddec98dfe6f2414dd1f782ec767`**。
+- 用原版 BOOT.BIN 的 kc 字段换成它、cmdline 追加 `sm8750-gpu-hang-ms=300000` 得
+  `BOOT_BIN.diag300` sha256 **`3e4a75775f6dc7c559dd2b61ffb2817ddbf72a80910b13d6b462e1ab53d2654a`**；
+  ESP `macos_esp_diag300.img` sha256 **`57aff82c69a54961c2a84e621d3d9703c13660bd6b111ac51fa06b9257d9b6ab`**。
+  TWRP 写 sda17 读回一致；a 槽重启（01:44:55）。上机 `kern.bootargs` 确认 `sm8750-gpu-hang-ms=300000`。
+- 说明：01:39 那次“切 fastboot”的工具调用被中断，重启后先是回到了 replay60（bootarg 60000）；
+  确认后重新分步切槽、刷 diag300 才真正上机。
+
+### 12.2 结果：窗口一到就恢复，间隔≈300 s
+
+- 采样：01:45:08–01:50:21 `recoveries 0`；**01:50:31 变 1**；01:51:32 仍 1；01:57:31 已为 2；
+  02:01:09 uptime 17 min 时 `recoveries 3 watchdog 3`（`jobs_replayed 12 jobs_failed 4`）。
+- dmesg：`[ 1019.512608]: … watchdog: no progress (detail 0x1c7000007a4), fence 1956 of 1965 submitted,
+  RBBM 00ec1405/00000008 …`，`gpu recovery: culprit slot 17 mediaanalysisd fence 1957; skipped 1;
+  jobs in flight replayed: 8 …`。1019.5 s + 01:44:55 = 02:01:54，正是第 3 次。
+- 第 1 次 01:50:31 是启动后 ~336 s；第 2 次在 01:51:32–01:57:31 之间（与第 1 次 +300 s 吻合）。
+  **恢复间隔与 busy 窗口长度一一对应**：60 s 版约 0.62 次/分 → 300 s 版约 1/5.4 分钟 ≈ 0.18 次/分。
+- 结论：**`mediaanalysisd` 的那条 dispatch 不会完成**（不是“合法地慢”，给 5 分钟也不完成）。
+  把超时窗口调大只是把 recovery 频率按比例压低，不是修复。watchdog busy-aware 的源码移植是对的，
+  但不是根因；根因在派发给 GPU 的提交内容（NativeMetal 生成的 PM4/描述符让 GPU 一直处于 busy 而不前进）。
+  这条也否定了 §9.5/#3 “RBBM bit22 若为 0 才查提交内容”的分支——bit22 一直是 1（快照 `00ec1405`），
+  说明是 shader 侧在忙、CP 停住。
+- 设备当前（02:01）：**diag300 内核**（`sm8750-gpu-hang-ms=300000`），`recoveries 3`，屏幕锁屏。
+  diag300 只用于诊断，**不应长期使用**；回退到 replay60 只需刷 `macos_esp_replay60.img`
+  （sha `053e8a89…`，bootarg 60000），或原始 `macos_esp_orig60.img`（`56adc553…`）/
+  `macos_esp_fixedcopy.img`（`1a2a901d…`，原版 image32）。
