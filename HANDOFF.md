@@ -748,3 +748,52 @@ submits 64（02:01:28）→ 256 → 512 → … → 1792（02:07:09）→ **2048
   `launchctl asuser 502 launchctl unsetenv <name>` 撤销（别把这些调试环境变量留在会话里）。
 - 另：`sysctl -n machdep.sm8750_gpu_recovery` 当前仍是指纹 `recoveries 8 watchdog 8`（第 8 次在 02:29），
   之后因为 mediaanalysisd 被重启后空闲，计数未再涨（`uptime 53 min`）。设备屏幕锁屏。
+## 14. 2026-12-25 02:38–02:49：取回 NativeMetal 提交日志成功——首次看清卡死前的 dispatch 序列
+
+### 14.1 诊断日志真的写出来了
+
+按 §13 注入环境变量后，mediaanalysisd（当时 pid 2691）在被 `kickstart` 后**重新接了任务**（recoveries 9 → 10），
+并真的把 `NATIVE_METAL_DIAG_LOG` 写进了容器目录：
+`/Users/xran/Library/Containers/com.apple.mediaanalysisd/Data/tmp/nm-media.log`（65,796 B，278 行）
+与 `.../Data/tmp/nm-cs`（120 个文件）。
+（此前“没有文件”只是因为等待窗口内它还没开始提交，不是开关无效。）
+- 注意 `NATIVE_METAL_DIAG_LOG` 默认上限 `NATIVE_METAL_DIAG_MAX_KB=64`（64 KiB）→ 本次日志恰好 65,796 B 撞线，
+  **日志在 64 KiB 处被截断，最后一行不是卡死点**。已 `launchctl asuser 502 launchctl setenv NATIVE_METAL_DIAG_MAX_KB 16384`
+  并重启（pid 3201），新日志 02:49 开始写（3 行：`base limits …`、`PRE-SUBMIT #1 dispatches=0`、`submit #1 rc=0 fence=6263`）。
+  **下次要读的完整日志就是这份**。
+
+### 14.2 日志格式与已读出的内容
+
+`[NM-V2 pid=…]` 前缀，行种：`CS-DISPATCH fn=<名字> grid=(gx,gy,gz) tpg=(tx,ty,tz) ind=0 shader_va=0x… instrlen=N constlen=N
+regs=F/H shared=N pvt=… wg=… rr=… uboMask=… rwBuf=… descVa=0x…`；`CS-TPG-SPEC …`；`MTLCompiler stitch …`；
+`PRE-SUBMIT #<n> draws=N dispatches=N segs=N`；`submit #<n> rc=0 fence=<f> draws=N dispatches=N segs=N rp=…`。
+- 278 行里 `CS-DISPATCH` **232 条**，`PRE-SUBMIT` 只有 3 条，`submit` 3 条：
+  #1 / #2 都是 `dispatches=0`，**#3 是 `dispatches=83`、`fence=6252`**（第 202 行附近）。
+  submit #3 之后还有 69 条 `CS-DISPATCH` 却再没有 `PRE-SUBMIT`——但这是 64 KiB 截断造成，不能判定。
+- 出现过的 kernel 名（整份日志）：`ndArrayIdentity` 69、`reduce_stitched` 54、`f16MatrixMultiplyTN_aligned` 36、
+  `f16MatrixMultiplyNT_unaligned` 24、`f16MatrixMultiplyNN_unaligned` 21、`ndArrayLUTGEMV_xReduce` 20、
+  `ndArrayIdentityTranspose` 5、`f16MatrixMultiplyNN_aligned` 3。→ **全部是 MPSGraph 的 GEMM/归约/恒等/转置类 kernel**，
+  不是图形/UI；规模都是小 grid（如 `reduce_stitched grid=(8,1,1) tpg=(4,128,1)`、`ndArrayLUTGEMV_xReduce grid=(768,8,1) tpg=(64,4,1)`）。
+- 已确认：`PRE-SUBMIT #3` 的 `dispatches=83` 是 **该 command buffer 的 `_diagDispatchCount`**（逐 CB 累加，
+  `NativeAdrenoMetalV2.mm:35652`），`CS-DISPATCH` 日志行是编码期打的，两个数不是一对一。
+- 设备 recovery 计数到 10（第 10 次 02:47:34，dmesg uptime 3759.63，fence 6259 culprit mediaanalysisd；
+  `skipped 1; jobs in flight replayed: 1 (fences 6260-6260)`）。
+
+### 14.3 把文件从设备取回主机的方法（没有 adb 时）
+
+- 设备 en0 = 192.168.68.243，主机 WLAN = 192.168.68.199；**但设备 ping 主机 100% 丢包**（Wi‑Fi client isolation），
+  所以主机开 HTTP 接收（8765）让设备 curl POST **超时（curl 28）**——这条路走不通。
+- **可行：串口（COM11，9600 8N1）base64**。`gzip -c /tmp/nm-media.log | base64` → 串口回显里混着 ANSI 转义，
+  主机侧 `-replace '\x1b\[[0-9;?]*[A-Za-z]'` 清掉后按 `^[A-Za-z0-9+/=]{20,}$` 收集行、拼起来解码，得到 3634 B gz →
+  gzip 解压 = 65796 B 原日志。**已存主机** `.work/r8-nm-media.log`（和 `.work/r8-nm-media.log.gz`、`.work/r8-b64media.txt`）。
+  文件要先 `cp` 到容器目录外再 chmod 644（设备 root shell 能读，主机侧不用 adb）。
+- `nm-cs.tgz` 225,116 B（gzip 后 223,680 B）太大，还没回传；**要的话只取需要的那个 `sh_<va>.txt`**（含 fn 名/grid/tpg）。
+- 小坑：`strings "$B" | grep -q` 在设备沙盒里会假阴性（strings 没输出）；验证符号要用 `grep -a -c`。
+
+### 14.4 当前状态（02:49）
+
+- 设备仍是 diag300（`sm8750-gpu-hang-ms=300000`），`recoveries 10`，锁屏。
+- mediaanalysisd 现为 **pid 3201**（`kickstart -k` 后），环境变量：`NATIVE_METAL_LOG_ALL_SUBMITS=1`、
+  `NATIVE_METAL_DIAG_LOG=…/Data/tmp/nm-media.log`、`NATIVE_METAL_DUMP_CS_DIR=…/Data/tmp/nm-cs`、
+  `NATIVE_METAL_DIAG_MAX_KB=16384`。日志刚起头（3 行）→ **等它下一次提交后读完整日志**，看提交 #4 的 dispatch 序列尾，
+  找出 `fence 6259`（第 10 次 recovery 的 culprit）对应的那条 kernel。
