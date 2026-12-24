@@ -639,11 +639,16 @@ macOS 侧也没有 `sm8750-gpu-hang-ms` 的 sysctl，所以阈值实验必须先
 ### 11.4 上机结果（slot a，原版 cmdline + 60 s）
 
 00:31 启动（重放版 KC + `sm8750-gpu-hang-ms=60000`）。`recoveries`：0 → 00:33:11 变 1 → 00:46:29
-变 2 → 00:48:31 为 4 → 00:53:56 为 9（uptime ~23 min）；平均值约 **0.4 次/分**。
-对比：原始 image32 同一 60 s 参数下 50 分钟从 1 涨到 37（约 **0.74 次/分**）。
+变 2 → 00:48:31 为 4 → 00:53:56 为 9（uptime ~23 min）→ 01:22:03（uptime 52 min）为 32。
+**更正（01:22）**：此前写的“恢复率减半（0.4 vs 0.74 次/分）”是拿重放版前 23 分钟的平均和原版
+50 分钟的累计直接比，口径不一，不成立。两个窗口的完整观察时间取同口径后：
+重放版 52 分钟 32 次 ≈ **0.62 次/分**；原版 orig60 从 22:58:19（第 1 次）到 00:27:15（第 37 次）
+约 89 分钟 36 次 ≈ **0.40 次/分**。**重放版并没有更低，反而略高**；也就是说
+busy-aware watchdog + 60 s 参数在这台设备上并没有带来可测的改善。
+唯一能说的是：watchdog 现在按源码改了 busy 语义，但 recovery 循环仍在，根因未解决。
 console 里仍出现 `gpu hang snapshot 1/3: watchdog: no progress (detail <rptr><32>|fence>)`，
-`gpu recovery: culprit slot 4 mediaanalysisd`，`RBBM 00ec1405`（bit22 GPU busy 置位）。
-这说明 watchdog 源码修复 + 60 s 上机后 **总线复活率减半但恢复仍反复**；
+`gpu recovery: culprit slot 4 mediaanalysisd`，`RBBM 00ec1405`（bit22 GPU busy 置位），
+`FSR 00000400`（`A830Regs.h` 写明 0x400 是 FORMAT 字段，不在 fault mask 0xC00001FE 内，**不是故障位**）。
 `mediaanalysisd` 那个 dispatch 的真实根因（不是超时窗口）还没解决。
 **P0 仍未解决。** 当前设备上就是这个 `replay60` 镜像（boot-args 含 hang-ms=60000）。
 蓝牙 H4 统计正常增长（`bt-path1 H4 stats … completions 94 …`），`bluetoothd` 运行、
