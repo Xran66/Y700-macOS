@@ -1,0 +1,55 @@
+name: kext-compile
+
+# Compile the A830 GPU kext sources with a real Apple toolchain on a macOS runner.
+# Mirrors y700_nativemetal/kext/README.md (the container recipe) but uses the runner's Xcode
+# clang and iOS SDK, and syncs the pinned XNU tree with `tools/xnu-tree sync`.
+on:
+  push:
+    paths:
+      - 'y700-macos/drivers/soc/gpu/Sm8750Gpu/adreno830/**'
+      - 'y700_nativemetal/kext/**'
+      - '.github/workflows/kext-compile.yml'
+  workflow_dispatch:
+
+jobs:
+  sm8750gpu:
+    runs-on: xcode-27
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain info
+        run: |
+          uname -a
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          ls "$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Versions/A/Headers" | head -10
+          python3 --version
+      - name: Sync pinned XNU headers
+        run: |
+          python3 y700-macos/tools/xnu-tree sync "$RUNNER_TEMP/xnu-src"
+      - name: Compile Sm8750Gpu objects (busy-aware watchdog set)
+        run: |
+          set -euo pipefail
+          export REPO="$GITHUB_WORKSPACE/y700-macos"
+          export XNU="$RUNNER_TEMP/xnu-src"
+          export SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export CC="$(xcrun -find clang++)"
+          export KB="$RUNNER_TEMP/kb"
+          mkdir -p "$RUNNER_TEMP/kext-out"
+          # The files touched by the watchdog fix; A830Regs.h/A830Fence.h/A830Recovery.h/
+          # A830Irq.h are headers they include, so this checks the new declarations too.
+          for name in A830Fence A830Irq A830Recovery Adreno830Start; do
+            echo "== compiling $name.cpp"
+            bash y700_nativemetal/kext/compile_sm8750gpu.sh \
+              "$REPO/drivers/soc/gpu/Sm8750Gpu/adreno830/$name.cpp" \
+              "$RUNNER_TEMP/kext-out/$name.o"
+          done
+          ls -l "$RUNNER_TEMP/kext-out"
+      - name: Upload compiled objects
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sm8750Gpu-watchdog-objects
+          path: ${{ runner.temp }}/kext-out
