@@ -1081,3 +1081,23 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
 - 本轮**只做到定位**，没有改代码、没有上机。这是一条**首次有明确上游修复可对照**的根因假设（之前 6 组全证伪）。
 - 相关文件（主机）：`.work/r10-sh_418300.ir3`、`r10-sh_3b3cc12f00.ir3`、`.work/wsl-r10-*.sh`；
   上游补丁在 WSL `/home/xran/upstream-y700/userland/metal/mesa/0019-*.patch`。
+### 23.3 验证：上游 0019 补丁能干净地打在 pin 85fda3b 上（04:26）
+
+- 从 GitLab 取 pin `85fda3b` 的 `src/freedreno/ir3/ir3_legalize.c`（88,384 B，`/tmp/ir3_legalize_pin.c`）：
+  **没有 `is_loop_exit`**；`mark_jp` 仍是旧的 `assert(!list_is_empty(&block->instr_list))`（1223 行）。
+- 把上游 0019 补丁用 `patch -p1 --dry-run` 打到这个文件上：**3 个 hunk 全部成功**（offset -5 / -5 / -17）。
+  实际打上后 `is_loop_exit` 出现在 1007 行、`reconvergence_point && is_loop_exit(block)` 在 1066 行。
+  → **补丁与我们的 pin 兼容，可以直接用**。
+- 这也确认 `manifests/mesa_pin.json` 的 millennia：85fda3b 创作 2026-03-07 / 合入 2026-06-30，早于 12-24 的修复。
+- 备注：上游 y700 自己的 Mesa pin 是 `410402205e4a54f6b596f30afbfa48903b2a574b`（`pins/mesa.lock.toml`），不同树；
+  0019 是它 12-24 自己补的。
+
+### 23.4 要走通“修好”还差什么（给下一轮）
+
+- 需要在 macOS VM 上重编 `NativeAdrenoMetal.bundle`：`tools/build_bundle_macos.py --mesa-src <mesa源码> --mesa-build <arm64e mesa build> …`
+  目前 VM/WSL 里都**找不到 Mesa 源码和静态库**（`libnir.a`/`libfreedreno_ir3.a` 都没有）。
+- 可行路线：下载 mesa `85fda3b` 的 tarball（GitLab 可达，HTTP 200；~53 MB），解开，
+  `git apply` 现有 4 个 `patches/mesa-a830/000*.patch` + 上游 `0019-*.patch`，在 macOS 上以 arm64e 构建这些静态库
+  （Xcode/clangxx 已在 VM: `~/y700-work/clangxx-nostackcheck`），再跑 build_bundle_macos.py 产 bundle，
+  通过现有刷机流程替换设备上的 `/System/Library/Extensions/NativeAdrenoMetal.bundle`，观察 recovery 是否停止。
+- 如果重编成本太高，也可以用 `macos_esp` 等现有工具先把 bundle 备份，再试。
