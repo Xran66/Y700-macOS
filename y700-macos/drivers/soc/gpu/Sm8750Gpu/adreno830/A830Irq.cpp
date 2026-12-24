@@ -474,13 +474,14 @@ void A830Irq::snapshot(A830FaultReport *out)
     *out=r;
 }
 
-bool A830Irq::probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem)
+bool A830Irq::probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem,bool *busy)
 {
     RecoveryAccess access(*this);
     if(!access.allowed())return false;
     if(!started_)return false;
     if(!gxAcquire()) {gxRelease();return false;}
     *rptr=gpuRead(A8XX_CP_RB_RPTR);
+    if(busy)*busy=(gpuRead(A8XX_RBBM_STATUS)&A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP)!=0;
     lockMmio();
     *ib1_base=readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE)|uint64_t(readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE_HI))<<32;
     *ib1_rem=readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE);

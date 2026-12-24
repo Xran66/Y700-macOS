@@ -405,3 +405,69 @@ Sm8750Gpu: gpu recovery: culprit slot 17 mediaanalysisd fence ...; skipped 1; jo
 | `y700_nativemetal/build_image.py` | 打包 `BOOT.BIN` / ESP sparse / boot 镜像 / `candidate/` |
 | `native-metal/tools/` | `build_mesa_macos.py`、`build_bundle_macos.py`、`build_mesa_host.py` 等 |
 | `y700_nativemetal/README.md` | NativeMetal 集成简述（含 boot 格式说明） |
+
+## 9. 接手续查（2026-12-24 晚间）：P0 的根因与移植修复（**尚未重编/刷机验证**）
+
+### 9.1 现场复核（COM10 内核 console + COM11 root shell）
+
+- 设备 bundle 哈希 `9bda1a9e…` 与 §7 的 `image32` 一致；开机 34 分钟 `recoveries 538 / watchdog 538`，
+  `last_cause 3`，之后 `mediaanalysisd` 空闲时计数停在 538 不再增长——循环只在它真正提交 GPU 工作时出现。
+- console 里的 `FSR 0x400` **不是 SMMU 故障位**：`A830Regs.h` 的 `A830_SMMU_FSR_FAULT_MASK = 0xC00001FE`，
+  `0x400` 是 FORMAT 字段（`A830Regs.h:860` 的注释本来就这么写）。所以 §6 “先确认 FSR 0x400 fault 路径”
+  这条线索是误读——没有 fault detail 行是因为根本没有 fault。真正触发的是 **fence watchdog**
+  (`A830Fence::watchdogTick`，detail `0x1f4` = 500 ms) 与 recovery 自身的 watchdog。
+- 快照 1/3 的 `RBBM 00ec1405`：bit 23 (`GPU_BUSY_IGN_AHB`) 与 bit 22 都置位；`mediaanalysisd` 的
+  `.diag`（`/Library/Logs/DiagnosticReports/mediaanalysisd_2026-12-24-182523_*.diag`）显示它在
+  Espresso/MPSGraph 里跑 SoundAnalysis 的预编译推理——典型的“CP 停下等 shader 出结果”的长 dispatch。
+
+### 9.2 根因
+
+fork 基于 v0.14.0，两处 watchdog 都是“CP 500 ms 没有进展就杀 job”；而 **MediaAnalysis 的一次推理
+dispatch 可以合法地跑超过 500 ms**。上游已在 `0af88f3f`（v0.15.0 重构）写明：
+“A dispatch that keeps the shaders busy is no hang for ten seconds, where the CP standing still was one
+after half a second.” fork 没有带上这项修复，于是每秒“杀 job → mediaanalysisd 重试 → 再杀”。
+
+### 9.3 本次代码改动（移植上游语义）
+
+- `A830Regs.h`：补 `A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP (1u << 22)`（fork 原来只有 bit23）。
+- `A830Irq::probe(..., bool *busy=nullptr)`：额外读一次 `RBBM_STATUS` 的 bit22（同一次 GX aperture 内）。
+- `A830Fence`：`A830FenceConfig` 新增 `busy_ms`（默认 10000，`0` 取默认；小于 `hang_ms` 时夹到 `hang_ms`）；
+  `watchdogTick` 用 **`wd_quiet_ms_`（GPU 不忙的连续时长）** 判定：`quiet >= hang_ms` 或
+  `stalled >= busy_ms` 才算 hang。CP 指针仍在动（fence/RPTR/IB1）时一律清零 `wd_stalled_ms_`/`wd_quiet_ms_`
+  （删除了旧 `wd_progress_retries_` 上限：上游重构后不再限制 progress 次数）。
+- `A830Recovery`：`A830RecoveryConfig` 新增 `busyMs=10000`（校验 `busyMs >= watchdogLimitMs`）；
+  `watchdogTick` 同样读 `RBBM_STATUS` bit22，把 `wdLastProgress_`（忙或不被忙的进展）与 `wdBusy_` 分账；
+  不再限制 progress 重试次数。
+- `Adreno830Start.cpp`：`A830FenceConfig` 的位置初始化补 `busy_ms` 位；`sm8750-gpu-hang-ms` 调大时
+  同时把 `busy_ms` 抬到同值；`A830RecoveryConfig` 的 `busyMs` 同理。
+- 测试：`test_a830fence.cpp` 修正旧断言（`stalled_ms` 从首 tick 起就计数，500/1500/2000）、新增
+  `watchdogBusy` 与 `watchdogBusyThenIdle`；`test_a830recovery.cpp` 新增 `testWatchdogBusy`。
+
+### 9.4 本机验证状态（如实记录）
+
+- 环境：这台 Windows 主机只有 WSL2 Ubuntu 24.04（clang 18）、没有 Docker 镜像/上一次的 `/root/y700-build`/
+  macOS SDK。已用 `y700-macos/tools/xnu-tree sync` 拉出 pinned XNU 源码（`ac9718fb` + 162 patches）到
+  `~/y700/xnu-src`；用 host-test 头文件对 `A830Fence.cpp`、`A830Irq.cpp`、`A830Recovery.cpp` 过了
+  `-Werror` 语法检查。
+- 隔离副本里只跑 watchdog 用例：**`PASS watchdog cases: 91 checks`**（`watcherHang/watchdogProgress/
+  watchdogBusy/watchdogBusyThenIdle/watchdogWithoutIrq/watchdogThreaded` 全绿）。
+  未修改的基线在同一环境会先在旧断言 `stalled_ms==0`、“`retired==4`” 处失败，故整份
+  `run-host-tests.py` 在本机不可作回归基线（且 clang18 需 `-Wno-missing-field-initializers`）。
+- **没有做**：kext 对象交叉编译（缺 SDK 头）、`collection.py --persistent-data` 重链接、
+  `y700_nativemetal/build_image.py` 打包、fastboot 刷 `macos_esp`、上机验证。所以 §0/§4 的设备状态
+  仍是旧 `image32`，这份修复只有源码级与 host 级证据。
+
+### 9.5 接手人下一步（最短路径）
+
+1. 在带 `erhai-macos-build:72bd104aabefd5bd` 镜像 + `MacOSX26.1.sdk` + `xnu-src` 的容器里按
+   `y700_nativemetal/kext/README.md` 重编 `A830Fence.o`、`A830Irq.o`、`A830Recovery.o`、`Adreno830Start.o`、
+   `Adreno830Status.o`（以及受影响的 `.h` 的所有者），覆盖 `/root/y700-build/native-kexts/Sm8750Gpu/`，
+   重跑 `coalesce-weak.py` → `collection.py --persistent-data` → `build_image.py --bundle <image32 bundle>`。
+2. 刷 `macos_esp` 后看 `machdep.sm8750_gpu_recovery` 的 `watchdog` 是否不再每秒涨、console 里
+   `hang snapshot 1/3` 是否还出现 detail `0x1f4`。
+3. 若还出现，再看新快照的 `RBBM_STATUS`：bit22 若是 0 而 CP 确实不前进，才轮到查提交内容/描述符。
+   另注意 `y700_nativemetal/build_image.py` 若只重打 ESP 需保持 `sm8750-gpu-hang-ms` 不设（用默认 500/10000）。
+4. CI 的 `native-metal-bundle` 最近失败与 watchdog 无关：meson 的 `ir3-isa` 生成阶段
+   `ModuleNotFoundError: No module named 'mako'`（workflow 建了 `$RUNNER_TEMP/tools-venv`，但 ninja 的生成器
+   用 `/opt/homebrew/bin/python3.15` 跑）。修 workflow/生成器 python 后可恢复 bundle CI。
+5. P1 的 `TARR_image_scale_bias` 未定位；与 P0 无关（本次未动）。

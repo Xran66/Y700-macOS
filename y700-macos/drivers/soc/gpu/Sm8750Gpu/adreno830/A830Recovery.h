@@ -97,7 +97,11 @@ struct A830RecoveryConfig {
     /* Linux erhai-v1.0.2 msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94, a8xx_gpu.c:1336:
      * DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms) halved to 250 ms with CP progress probing, 500 ms no-progress limit. */
     uint32_t watchdogPeriodMs=250;  /* progress check period while work is in flight */
-    uint32_t watchdogLimitMs=500;   /* no progress for this long = hang */
+    uint32_t watchdogLimitMs=500;   /* no progress and nothing busy behind the CP for this long = hang */
+    /* The CP does not move because shaders run (RBBM_STATUS GPU_BUSY_IGN_AHB_CP): one dispatch (a media analysis
+     * inference is one) may take seconds. A GPU that does not move at all raises HANG_DETECT itself long before; this
+     * ends an endless shader. Linux amdgpu lockup_timeout: 10000. Ported from upstream 0af88f3f (v0.15.0). */
+    uint32_t busyMs=10000;
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
 };
 
@@ -175,8 +179,8 @@ private:
     uint64_t pendingDetail_=0;
     bool lost_=false,running_=false,initialized_=false,replaying_=false;
     /* watchdog */
-    uint64_t wdLastProgress_=0;
-    uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0,wdProgressRetries_=0;
+    uint64_t wdLastProgress_=0,wdBusy_=0;
+    uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
     uint64_t wdIb1_=0;
     bool wdArmed_=false;
 };

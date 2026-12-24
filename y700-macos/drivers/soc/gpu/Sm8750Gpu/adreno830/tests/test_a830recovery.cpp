@@ -247,6 +247,30 @@ static void testWatchdog()
     CHECK(!gRecovery.watchdogTick(gEnv.now) && gHw.log.size()==logged);
 }
 
+/* Ported from upstream 0af88f3f (v0.15.0): shaders behind a standing CP are not a hang until busyMs (10 s), while a
+ * standing CP with nothing busy behind it is a hang after watchdogLimitMs (500 ms). */
+static void testWatchdogBusy()
+{
+    boot();
+    gOps.retired=110;
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
+    unsigned fired=0;
+    /* 20 ticks at 500 ms: the 20th is the 10 s busyMs limit. */
+    for(unsigned i=0;i<19;++i) {CHECK(!gRecovery.watchdogTick(gEnv.now));gEnv.now+=500000000ull;}
+    CHECK(gRecovery.watchdogTick(gEnv.now)==1 && gRecovery.pending());
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().watchdogHangs==1);
+
+    /* Busy first, then idle: a sample with nothing busy behind the CP, watchdogLimitMs after the last busy sample,
+     * reports the hang. */
+    boot();
+    gOps.retired=110;
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
+    for(unsigned i=0;i<10;++i) {CHECK(!gRecovery.watchdogTick(gEnv.now));gEnv.now+=500000000ull;}
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0;
+    CHECK(gRecovery.watchdogTick(gEnv.now)==1 && gRecovery.pending());
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().watchdogHangs==1);
+}
+
 /* An idle GPU: no pending interrupt, RBBM_STATUS idle, everything retired. */
 static void quiet()
 {
@@ -343,6 +367,7 @@ int main()
     testFailedRecovery();
     testReports();
     testWatchdog();
+    testWatchdogBusy();
     testSlumberInteraction();
     testProfiles();
     std::printf("PASS: A830 recovery: gate, mask, snapshot, jobs failed, GBIF halt GX/client/arbiter, forceOff, S4-S7 "

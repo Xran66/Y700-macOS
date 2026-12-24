@@ -2102,12 +2102,13 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     IOReturn r=d->irq.start(irq);
     if(r!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,0,r,0,r);
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano: sm8750-gpu-hang-ms (adreno830_board_hang_ms, 0: the 2000 ms default) for the fence watchdog, as for the recovery's. */
+    /* UniXNU-piano: sm8750-gpu-hang-ms (adreno830_board_hang_ms) for the fence watchdog, as for the recovery's;
+     * busy_ms 0 keeps the busy-aware default (10000 ms of shaders behind a standing CP). */
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,adreno830_board_hang_ms(),0,fenceSignalled,d};
+                                 0,adreno830_board_hang_ms(),0,0,fenceSignalled,d};
 #else
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,0,0,fenceSignalled,d};
+                                 0,0,0,0,fenceSignalled,d};
 #endif
     if((r=d->fence.start(fence))!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,1,r,0,r);
     /* The completion waits, and the queue meter's stamp of every fenced submission (ARCHITECTURE 4.13.5). */
@@ -2621,7 +2622,10 @@ void bindPower(Adreno830Device *d)
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: sm8750-gpu-hang-ms, the no-progress time the software watchdog calls a hang (the board keeps it in 1000..60000). A
      * full-panel pass at low clocks can run past the 2 s that suit the 13T's iPadOS work. */
-    if(const uint32_t hang_ms=adreno830_board_hang_ms())recovery.watchdogLimitMs=hang_ms;
+    if(const uint32_t hang_ms=adreno830_board_hang_ms()) {
+        recovery.watchdogLimitMs=hang_ms;
+        if(recovery.busyMs<hang_ms)recovery.busyMs=hang_ms;   /* a larger hang_ms also extends the busy window */
+    }
 #endif
     d->recovery.init(recovery,d->power_win,d->power_env,d->power_ops,d->recovery_ops,&d->power_state);
     d->power_state.start(d->level,d->bus);

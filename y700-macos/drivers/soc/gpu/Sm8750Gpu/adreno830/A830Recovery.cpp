@@ -43,12 +43,13 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
     if(!ops.gmuForceOff || !ops.gmuStart || !ops.cpStart || !ops.secureResume || !ops.lastSubmitted || !ops.retired)
         return kIOReturnBadArgument;
     if(!recoveryOps.failInflight || !recoveryOps.gate || !recoveryOps.plan || !recoveryOps.replay)return kIOReturnBadArgument;
-    if(!config.watchdogPeriodMs || config.watchdogLimitMs<config.watchdogPeriodMs || !config.gbifTimeoutUs)
+    if(!config.watchdogPeriodMs || config.watchdogLimitMs<config.watchdogPeriodMs || config.busyMs<config.watchdogLimitMs ||
+       !config.gbifTimeoutUs)
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
     pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=replaying_=false;
-    wdArmed_=false;wdProgressRetries_=0;
+    wdArmed_=false;
     power_->setFaultSink(sinkReport,this);
     initialized_=true;
     __atomic_store_n(&gRecovery,this,__ATOMIC_RELEASE);
@@ -320,7 +321,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
     if(stats_.lastMs>stats_.maxMs)stats_.maxMs=stats_.lastMs;
     stats_.lastUs=uint32_t((end-begin)/1000);
     if(stats_.lastUs>stats_.maxUs)stats_.maxUs=stats_.lastUs;
-    wdArmed_=false;wdProgressRetries_=0;
+    wdArmed_=false;
     rops_.gate(rops_.context,A830GateOpen,cause);
     adreno830_status_running();
     __atomic_store_n(&running_,false,__ATOMIC_RELEASE);
@@ -336,6 +337,9 @@ bool A830Recovery::watchdogTick(uint64_t now)
     if(power_->phase()!=A830PowerActive || fence==ops_.lastSubmitted(ops_.context)) {wdArmed_=false;return false;}
     if(!power_->accessBegin(true))return false;
     const uint32_t rptr=rd(A830PowerWinGpu,gpuReg(A8XX_CP_RB_RPTR));
+    /* Work behind the CP (shaders, rasterizer, caches): a dispatch may take seconds, so a CP that stands still while
+     * they run is not a hang until busyMs. Ported from upstream 0af88f3f. */
+    const bool shading=rd(A830PowerWinGpu,gpuReg(A8XX_RBBM_STATUS))&A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
     uint32_t lo=0,hi=0,rem=0;
     if(rops_.readPipe) {
         rops_.readPipe(rops_.context,A8XX_PIPE_BR,A8XX_CP_IB1_BASE,&lo);
@@ -344,20 +348,21 @@ bool A830Recovery::watchdogTick(uint64_t now)
     }
     power_->accessEnd(true);
     const uint64_t ib1=uint64_t(hi)<<32|lo;
-    constexpr uint32_t kHangProgressRetries=3;  /* Linux erhai-v1.0.2 msm_gpu.h:241 DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
     if(!wdArmed_ || fence!=wdFence_) {
         wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-        wdLastProgress_=now;wdProgressRetries_=0;
+        wdLastProgress_=now;wdBusy_=now;
         return false;
     }
-    if((rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_) && wdProgressRetries_<kHangProgressRetries) {
+    if(rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_) {
         wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-        wdLastProgress_=now;++wdProgressRetries_;
+        wdLastProgress_=now;wdBusy_=now;
         return false;
     }
     wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-    if(now-wdLastProgress_<uint64_t(config_.watchdogLimitMs)*NsPerMs)return false;
-    wdArmed_=false;wdProgressRetries_=0;
+    if(shading)wdBusy_=now;
+    if(now-wdLastProgress_<uint64_t(config_.busyMs)*NsPerMs &&
+       now-wdBusy_<uint64_t(config_.watchdogLimitMs)*NsPerMs)return false;
+    wdArmed_=false;
     report(A830FaultWatchdog,uint64_t(rptr)<<32|fence);
     return true;
 }

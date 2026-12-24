@@ -258,15 +258,55 @@ void watchdogHang()
     EXPECT(rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
     rig->gpu.set(A8XX_CP_RB_RPTR,0x30);
     rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
-    /* the first look sets the signature; four more 500 ms looks without any change make 2 s: a hang */
-    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==0 && sink.lost==0);
-    for(int i=1;i<4;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
+    /* The first look sets the signature and counts one stalled period (500 ms); two more 500 ms looks make 1500 ms,
+     * the fourth reaches the 2 s hang limit. */
+    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==500 && sink.lost==0);
+    for(int i=1;i<3;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
     EXPECT(rig->fence.watchdogStats().stalled_ms==1500);
     EXPECT(a830HostRunCalls(true)>=1);
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog && sink.report.reason==A830ReasonHang && sink.report.detail==2000);
     EXPECT(sink.report.rptr==0x30 && sink.report.ib1_base==0x21000000 && sink.report.ib1_rem==12 && sink.report.submitted==10);
     EXPECT(rig->fence.watchdogStats().hangs==1 && adreno830_status.hangs==1);
     EXPECT(rig->gpu.apertureNow()==0 && a830HostRunCalls(true)==0);   /* not re-armed after a hang */
+    a830HostManualCalls(false);
+}
+
+/* Work behind the CP: RBBM_STATUS GPU_BUSY_IGN_AHB_CP (bit 22) keeps the watchdog quiet while shaders run (until
+ * busy_ms), and a GPU that then really stops is still called a hang after hang_ms. Ported from upstream 0af88f3f. */
+void watchdogBusy()
+{
+    a830HostManualCalls(true);
+    Rig *rig=fresh(true,500,2000);
+    rig->memptrs[1]=9;
+    rig->fence.submitted(10);
+    rig->gpu.set(A8XX_CP_RB_RPTR,0x30);
+    rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
+    rig->gpu.set(A8XX_RBBM_STATUS,A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP);
+    /* 19 looks with the shader busy: 9500 ms without progress; one more reaches busy_ms -> hang. */
+    for(int i=0;i<19;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
+    EXPECT(rig->fence.watchdogStats().stalled_ms==9500);
+    EXPECT(a830HostRunCalls(true)>=1);
+    EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog && sink.report.detail==10000);
+    a830HostManualCalls(false);
+}
+
+/* A GPU that was busy and stops being busy is a hang after hang_ms (the 500 ms quiet limit), not busy_ms. */
+void watchdogBusyThenIdle()
+{
+    a830HostManualCalls(true);
+    Rig *rig=fresh(true,500,2000);
+    rig->memptrs[1]=9;
+    rig->fence.submitted(10);
+    rig->gpu.set(A8XX_CP_RB_RPTR,0x30);
+    rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
+    rig->gpu.set(A8XX_RBBM_STATUS,A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP);
+    for(int i=0;i<5;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
+    EXPECT(rig->fence.watchdogStats().stalled_ms==2500 && sink.lost==0);
+    /* shaders finish, the ring stays stalled: 4 more 500 ms looks with nothing busy make 2000 ms quiet -> hang. */
+    rig->gpu.set(A8XX_RBBM_STATUS,0);
+    for(int i=0;i<3;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
+    EXPECT(a830HostRunCalls(true)>=1);
+    EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog);
     a830HostManualCalls(false);
 }
 
@@ -731,6 +771,8 @@ int main()
     recoveryCompletesWaiters();
     watchdogHang();
     watchdogProgress();
+    watchdogBusy();
+    watchdogBusyThenIdle();
     watchdogWithoutIrq();
     watchdogThreaded();
     retireKickWhileIrqOff();

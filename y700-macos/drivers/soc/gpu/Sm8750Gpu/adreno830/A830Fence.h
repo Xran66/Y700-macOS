@@ -55,7 +55,8 @@ struct A830FenceConfig {
     volatile uint32_t *memptrs;   /* CPU view of the memptrs page: +0 BR RPTR shadow, +4 BR fence, +8 BV RPTR, +12 BV fence */
     A830Irq *irq;                 /* watchdog probe and escalation; retire kick while 332 is off; may be null (no watchdog MMIO) */
     uint32_t watchdog_period_ms;  /* 0: 250 (Linux msm DRM_MSM_HANGCHECK_DEFAULT_PERIOD / 2) */
-    uint32_t hang_ms;             /* 0: 500 (2 * watchdog_period_ms; max 1000 ms with 3 progress retries) */
+    uint32_t hang_ms;             /* idle for this long with nothing busy behind CP = hang; 0: 500 */
+    uint32_t busy_ms;             /* GPU busy behind CP (shaders) allows the CP to stand still this long; 0: 10000 */
     uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
     void (*signalled)(void *context);   /* every signal(), interrupt context (A830PowerState::noteRetired); may be null */
     void *signalled_context;
@@ -91,7 +92,7 @@ class A830Fence final {
     /* watchdog progress signature */
     uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
     uint64_t wd_ib1_base_=0;
-    uint32_t wd_stalled_ms_=0,wd_progress_retries_=0;
+    uint32_t wd_stalled_ms_=0,wd_quiet_ms_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
     /* queue meter (4.13.5) */
