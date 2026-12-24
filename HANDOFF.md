@@ -556,3 +556,23 @@ macOS 侧也没有 `sm8750-gpu-hang-ms` 的 sysctl，所以阈值实验必须先
 - 以后要长期用 60 s：跑完整 Y700 覆盖层重建后，只把 `busy_ms/busyMs` 默认改大（或建真实 BOOT.BIN 时带上该 boot-arg），
   并把 `sm8750-gpu-hang-ms=60000` 计入 `HANDOFF §7` 的产物哈希表；不要再用「上游对象集合 + watchdog 改动的 55 个
   重编对象」的不完整构建根直接刷机。
+### 10.5 解锁（HID 注入）与最终设备状态（2026-12-24 23:13）
+
+- 设备停下后屏幕是锁屏（`CGSSessionScreenIsLocked=Yes`，xran 在 console）。串口 root shell 的
+  `osascript` 在 `launchctl asuser 502` 下能跑 `return 1+1`，但 `System Events` 会挂起（无 TCC 授权），
+  不要靠它。
+- 设备**出厂 boot-arg 已开** `sm8750-usb-hid=1`（另有 `erhai-touch-inject=1 erhai-keyboard-sim=1`）。
+  HID 输入是**另一个 USB 接口**，在 Windows 上是 `COM12`（VID_1209 PID_0001 MI_04），不是串口 shell。
+  协议见 `drivers/soc/usb/Sm8750Dwc3/HidInput.h`：每行一条 ASCII 命令，回复 `ok <n>`：
+  `K <mods> [<usage>...]`（HID usage page 7：q=0x14, 9=0x26, 8=0x25, 5=0x22, 4=0x21, 2=0x1f, 1=0x1e,
+  Return=0x28, Backspace=0x2a, 左 Command mod=0x08），`P <btn> <dx> <dy>`，`R`，`?`。
+  工具在 `.work/hid-send.ps1`（9600 8N1，DTR/RTS=true，发完行后读回）。
+- 进程：先发 `K 0 2c`（空格）唤醒；等几秒让 loginwindow 把密码框设为第一响应者。若此前已有字符
+  （如唤醒的空格）留在框里，会得到日志 `authFailWithMessage ... INCORRECT password`。正确做法：
+  `K 08 04`（Cmd+A）→ `K 0` → `K 0 2a`（Backspace）→ 输入 `14 14 26 25 22 21 1f 1e` 每键 `K 0 <u>` 后
+  `K 0` 松开 → `K 0 28` → `K 0`。之后 `ioreg -l -w0 | grep -c CGSSessionScreenIsLocked` 从 2 变 **0**，
+  xran 的 Dock/Finder/ControlCenter/SystemUIServer 都在（WindowServer pid 196）。
+- 当前设备状态（23:13，uptime 18 min）：**原版 image32 内核 + 启动参数 `sm8750-gpu-hang-ms=60000`**
+  （`macos_esp_orig60.img`，sha256 `56adc553…`）；`recoveries 1 watchdog 1`，从 22:58:19 起未再增长；
+  `sm8750-bt=1 sm8750-rotate=3`、蓝牙 H4 正常，屏幕已解锁到 xran 桌面。**不是** `1fcae1b` 的重编内核。
+  屏幕锁屏可由 HID 注入解锁；蓝牙键盘仍需物理验证（H4 统计与 `Erhai USB Keyboard` 在 ioreg 中存在）。
