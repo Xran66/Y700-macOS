@@ -49,6 +49,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/tools-venv"
           "$RUNNER_TEMP/tools-venv/bin/pip" install -q --upgrade pip
           "$RUNNER_TEMP/tools-venv/bin/pip" install -q meson ninja mako pyyaml packaging
+          # decode.py's shebang is `#!/usr/bin/env python3`; a macOS venv only links `python`.
+          ln -sf "$RUNNER_TEMP/tools-venv/bin/python" "$RUNNER_TEMP/tools-venv/bin/python3"
           echo "$RUNNER_TEMP/tools-venv/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
       - name: Install Rust nightly + rust-src (arm64e tier-3 target)
