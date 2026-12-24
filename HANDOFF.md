@@ -919,3 +919,33 @@ regs=F/H shared=N pvt=… wg=… rr=… uboMask=… rwBuf=… descVa=0x…`；`C
   是 **shader 执行层面**（IR3/PM4 生成）的挂死，而不是某条固定的 dispatch。
 - 设备当前（03:22）：recoveries 16，diag300 内核（hang-ms=300000），媒体分析进程 pid 4252（TPG-SPEC 仍关着），
   屏幕锁屏。调试 env 仍在（见 §16.3），收工前要 unsetenv。目标（P0 修复）未达成。
+## 18. 2026-12-25 03:26–03:31：CS_TILED 关闭对照——仍卡在 99-dispatch（recovery 17）
+
+- 03:26 撤销 `NATIVE_METAL_DISABLE_CS_TPG_SPEC`，设 `NATIVE_METAL_DISABLE_CS_TILED=1`（`NativeAdrenoMetalV2.mm:46651`，
+  关掉 compute 的 tiled 模式：`wantCsTiled`/`reflectFlags` 里 `WI_TILED` 位清掉）→ kickstart → **pid 4531**（ps eww 确认继承）。
+- 提交序列（pid 4531）：#1/#2 空；#3 83 → fence 6359；#4 101 → 6360；#5 88 → 6361；#6 103 → 6362；#7 106 → 6363；
+  #8 864 → 6364；#9 86 → 6365；**#10 99 → fence 6366（rc=0）**；#11 2 → Busy；#12 0 → Busy；
+  #13–#16 0 dispatch rc=0、fence 仍是 6366。与 §15 的循环形状一致（除 #10 这次 rc=0 但 fence 不完成）。
+- 03:27:09、03:28:09 `nm_v2_wait_fence failed fence=6366`（窗口 300 s 期间反复等）。
+- **03:31:01 recovery 17**：`[6365.645706] gpu hang snapshot 1/3: watchdog: no progress (detail 0x1ab000018dd),
+  fence 6365 of 6367 submitted, RBBM 00ec1405/00000008 …`；`[6365.645975] gpu recovery: culprit slot 26 mediaanalysisd
+  fence 6366; skipped 1; jobs in flight replayed: 1 (fences 6367-6367): 4:loginwindow x1`。
+  → **CS_TILED 关闭也没修**；卡点仍是那份 99-dispatch 提交（fence 6366）。
+- 归纳：两个“变编译”开关（TPG 特化 / CS tiled）都只是改变“哪条 shader 先卡”：TPG 关 → 83-dispatch 提交卡；
+  CS_TILED 关 → 99-dispatch 提交卡（同 §15）。**根因在 shader 二进制（IR3/PM4）执行本身**，不是派发规模或特化。
+- 当前（03:31）：recoveries 17，diag300（hang-ms=300000），mediaanalysisd pid 4531，
+  env：LOG_ALL_SUBMITS=1、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、**DISABLE_CS_TILED=1**（TPG_SPEC 已 unset）。
+  屏幕锁屏。目标 P0 未解决。
+
+### 18.1 接下来应该往哪里看（给下一轮）
+
+1. 剩余 env 开关逐个试：`NM_V2_SMALL_TPG_SPEC=0`、`NM_V2_WGS_DIV_SPEC=0`、`NM_V2_UBO_DIV_SPEC=0`、
+   `NATIVE_METAL_DISABLE_SS6_INDIRECT_CONSTS=1`、`NM_V2_DISABLE_FP_CONFIG=1`、`NATIVE_METAL_DISABLE_MULTI_DRAW=1`、
+   `NM_V2_BUFFER_BINDLESS_SKIP`。**每次实验后 unsetenv 上一个。**
+2. 真正的定位：从 `nm-media.log` 取卡死提交中每个 dispatch 的 `shader_va`，配 `nm-cs/sh_<va>.txt`（fn/ir3_bytes/
+   instrlen/regs/flags/uboMask/rwBuf），再看 `sh_<va>.ir3` 的 IR3 字节码；`nm-cs` 已 204 个文件。
+   需要读 IR3 的工具/脚本（仓库 `native-metal/rust`、`cpp/pm4-a740` 有反汇编/测试）。
+3. 也可以考虑**只在 mediaanalysisd 上禁用 MPSGraph 的 GPU 路径**作为 workaround（不是修复）：
+   例如给 mediaanalysisd 设 `MPSGRAPH_...` 之类未知；或 system 偏好 `com.apple.coremedia`。但先别动别人设置。
+4. 若要恢复温和状态：`launchctl asuser 502 launchctl unsetenv NATIVE_METAL_DISABLE_CS_TILED`（以及 §16.3 其余），
+   然后决定是否刷回 replay60（`macos_esp_replay60.img` sha 053e8a89…，bootarg 60000）或让 diag300 继续跑。
