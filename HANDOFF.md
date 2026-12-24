@@ -902,3 +902,20 @@ regs=F/H shared=N pvt=… wg=… rr=… uboMask=… rwBuf=… descVa=0x…`；`C
    是否存在可疑差异（例如某 shader 的 constlen/ubo 溢出导致越界读）。
 4. 记住上游在 v0.15.0 之后 `NativeAdrenoMetalV2.mm` 没改过（`git log v0.14.0..HEAD -- …/NativeAdrenoMetalV2.mm` 为空），
    上游只有 core/GpuScheduler 的“hangs the GPU loses its other jobs”机制（98b31398），不是渲染修复；所以不能指望直接 merge。
+## 17. 2026-12-25 03:16–03:22：TPG-SPEC 关闭的干净复现（recovery 16）
+
+- 03:14:37 以 `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` 再次 kickstart → **pid 4252**；日志里 `CS-TPG-SPEC` = 0。
+- 03:16–03:17：pid 4252 `submit #1/#2` (0 dispatch) 成功 → **`submit #3`（83 dispatch，fence 6335）成功** →
+  `submit #4… #12` **全部** `submit_ibs failed … status -536870187 (kIOReturnBusy)`（Job slot 被占住，`NativeAdrenoSubmit.cpp:177–180`）。
+  原因：`#3` 的 fence 6335 永不完成 → 恢复窗口里 `halted_` 且 range 有在途 → 一律 Busy。
+- 03:17:38，`nm_v2_wait_fence failed` fence 6335；**03:22:28 recovery 16**：
+  `[5865.265529] gpu hang snapshot 1/3: watchdog: no progress (detail 0x65000018be), fence 6334 of 6336 submitted, RBBM 00fe1507/0000000c …`
+  `[5865.265812] gpu recovery: culprit slot 6 mediaanalysisd fence 6335; skipped 1; jobs in flight replayed: 1 (fences 6336-6336)`
+  `[5865.270345] gpu recovery replay: 1 job resubmitted in 5 us (0); so far replayed 35, culprit jobs skipped 16, no-replay plans 0`
+  → 干净复现，**TPG-SPEC 关闭后卡点在 submit #3（83 dispatch）**，与 §16 的 recovery 15 一致。
+- 注意 RBBM 这次是 **`00fe1507`**（不是之前的 `00ec1405`）——busy 位的组合随卡点变化，但触发条件仍是
+  `watchdog: no progress`，detail 里 fence 号也对得上。
+- 结论：TPG 特化 **不是** 根因。卡点随编译特化改变（99→83），说明“哪条 shader 先不完成”会随派发/编译变化，
+  是 **shader 执行层面**（IR3/PM4 生成）的挂死，而不是某条固定的 dispatch。
+- 设备当前（03:22）：recoveries 16，diag300 内核（hang-ms=300000），媒体分析进程 pid 4252（TPG-SPEC 仍关着），
+  屏幕锁屏。调试 env 仍在（见 §16.3），收工前要 unsetenv。目标（P0 修复）未达成。
