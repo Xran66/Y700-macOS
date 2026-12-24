@@ -1265,3 +1265,39 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
   但这不是定论：mediaanalysisd 已空闲（`nmv2-pass-emit` 06:25 后只有 loginwindow 的，06:28 一次任务完成后又空闲），
   **recovery 只在它提交 GPU 工作时才出现**。要看是否真的变好，需要等它再次进入 GPU 工作循环。
 - 注意 recoveries 的计数是单调的（重启才归零）；不同 bundle 之间不能直接比“累计恢复数”。
+## 27. 2026-12-25 06:30–06:53：再补 0013 / 0017（共 7 个上游 ir3 补丁）——**仍然挂**
+
+### 27.1 做法
+
+- 0013（`ir3, tu: Fail the compile instead of ending the process`）与 0017（`ir3: Do not bring back 64-bit phis`）在 pin 85fda3b 上
+  `git apply` 失败（上下文不同）。用 `patch -p1 -F3`（fuzz 2）+ 手工补 1 个 hunk：
+  - 0017 两个文件都打上（ir3_context.c 的 nir_opt_if 加 `nir_opt_if_avoid_64bit_phis`；ir3_nir.c 的 OPT 加同一 flag）。
+  - 0013 除了 `ir3_context_error()` 一个 hunk 外都打上（jmp_buf error、setjmp(ctx->error)、ir3.c 的 return 0、tu_shader 等）；
+    pin 上那处是 `ctx->error = true; UNREACHABLE("");`（上游是 abort()）→ 手工改成 `longjmp(ctx->error, 1);`，删掉 .rej。
+  - 验证：`grep longjmp(ctx->error` =1；`nir_opt_if_avoid_64bit_phis` 在 ir3_context.c / ir3_nir.c 各 1；`is_loop_exit` 2。
+- 重打包 Mesa 源码树 → VM 覆盖 `/Users/xran/y700-work/r10-mesa-src`，`r10-rebuild-mesa2.sh` 重编（502/502，
+  lib 1,201,232 B）→ `r10-run-bundle.sh` 新 bundle **sha `23eab598…`（19,046,016 B）、cdhash `f78e10b1…`**
+  （`gpu-build.json` metal_source 待记）。
+- 用同一套“project 卷换 bundle → pack → BOOT.BIN（seed 长度+trust cdhash `0c6ed465`→`f78e10b1`、重排、新 uuid）→ ESP”流程：
+  BOOT.BIN sha **`2bd7f5f8…`**（143,984,656 B，seed 29,014,368，146 extents）、ESP sha **`2f86222a…`**；
+  TWRP 写 sda17 回读一致，a 槽重启 06:43。
+- 设备上确认：bundle sha 23eab598…、cdhash f78e10b1…、`sm8750-gpu-hang-ms=300000`、recoveries 从 0 开始计。
+
+### 27.2 结果：**还是挂**
+
+- 06:44 mediaanalysisd 开始提交（`nmv2-pass-emit submits=16`）；06:52（uptime 10 分钟）**recoveries 1**：
+  `watchdog: no progress (detail 0x17d00000761), fence 1889 of 1894 submitted, RBBM 00ec1405/00000008 …`
+  `RPTR 381 WPTR 676, BR IB1 0x167cd30000+0`；`culprit slot 5 mediaanalysisd fence 1890; skipped 2; jobs in flight
+  replayed: 3 (fences 1891-1894): 0:WindowServer x2 4:loginwindow x1`。与之前同型。
+- 已试的上游 y700 全部 ir3 补丁：0012、0013、0014、0016、0017、0018、0019（7 个）——**一起上都还挂**。
+  0013/0017 在这台设备上**没能证明有效**（0013 是编译失败路径改造，不影响能编过的 shader；0017 是 64-bit phi）。
+- 结论：**上游 y700 的 ir3 补丁集不是我们这个 99/83-dispatch 挂死的解**。
+  下一个方向应是换 Mesa 版本（上游 pin 是 `41040220…`，19 个补丁全含 + 时间新），或者从 NativeMetal 侧查
+  PM4 descriptor / 常量绑定（`constlen`、`ubo`、`rwBuf`）而不是 ir3 编译器。
+
+### 27.3 状态（06:53）
+
+- 设备：7 补丁 bundle、diag300 内核（hang-ms=300000）、recoveries 1、屏幕锁屏、mediaanalysisd pid 698。
+- 可用镜像（`.work/backup/`）：`macos_esp_r11fix7.img` `2f86222a…`（当前）；5 补丁 `macos_esp_r10fix5.img` `ef3e6f77…`；
+  0019-only `macos_esp_r10fix.img` `c0580457…`；原 diag300 `macos_esp_diag300.img` `57aff82c…`；replay60 `053e8a89…`。
+- 工作文件：`.work/r11-project-packed7.img`、`BOOT_BIN.r11fix7`、`r11-build-boot-fix7.py`、`r11-mesa-src-patched3.tar.gz`。
