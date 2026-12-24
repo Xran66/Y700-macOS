@@ -856,3 +856,49 @@ regs=F/H shared=N pvt=… wg=… rr=… uboMask=… rwBuf=… descVa=0x…`；`C
 2. 若 TPG-SPEC 是关键，回顾 `_specializedPipelineForThreadsPerThreadgroup` 的 pvtmem 计算
    （`pvt=512->0` 异常，可能把 per-item pvtmem 从 512 清 0 导致越界/死循环）；
 3. 也可从 h 里 9 个 `ndArrayConvolution2D` 的 grid/tpg（16,24,1)/(128,1,1) 与 instrlen 38/53/… 入手。
+## 16. 2026-12-25 03:02–03:16：TPG 特化对照实验——关掉后仍卡，卡点前移
+
+### 16.1 做法
+
+- `launchctl asuser 502 launchctl setenv NATIVE_METAL_DISABLE_CS_TPG_SPEC 1` → `kickstart -k` mediaanalysisd
+  → pid 3664（后有 pid 4252 干净重启）。`ps eww` 确认继承。
+- 该开关在 `NativeAdrenoMetalV2.mm:23601`，关掉 compute 流水线的 `_specializedPipelineForThreadsPerThreadgroup`
+  （不再按 tpg 重编 `CS-TPG-SPEC` 变体）。实验期间 `nm-media.log` 里 `CS-TPG-SPEC` 计数 = **0**（确认开关生效）。
+
+### 16.2 结果：**关掉 TPG-SPEC 也卡**
+
+- 期间 recoveries 14 → 15（03:08–03:14）。第 14 次（03:08:13，uptime 4998.72）culprit fence 6297 是
+  **旧 pid 3201 遗留的在途提交**（3201 已被我 kill 掉那条已经 submit 的 CB），会干扰读数；
+  第 15 次（uptime 5395.61）`culprit slot 6 mediaanalysisd fence 6310; skipped 1; jobs in flight replayed: 2
+  (fences 6311-6312)`，fence 6310 = **pid 3664 的 submit #3（83 dispatches）**。
+- 即 TPG-SPEC 关闭后卡点从“每轮第 8 个提交（99 dispatch）”**前移**到“第 3 个提交（83 dispatch）”。
+  同一程序（mediaanalysisd 的 MPSGraph 分析任务）仍在某条 shader 上不完成，只是哪条提交先卡变了。
+- 其它现象：恢复期间提交被拒 `rc=-2 / status -536870187 = kIOReturnBusy`（`NativeAdrenoPublish.cpp:436`
+  “GPU recovery is still in progress”的时间窗）。pid 3664 的 #4…#12 全部 Busy，#3 的 fence 6310 后来
+  `wrc=-10 nm_v2_wait_fence failed`。Busy 是恢复窗口的正常拒绝，不是新 bug。
+- 结论：TPG 特化不是根因（至少不是唯一）；**“某条 compute shader 在 A830 上不完成”** 是稳定的。
+  现在的新卡点 83-dispatch 提交（fence 6310，pid 3664 的 #3）可当作新的观察对象。
+
+### 16.3 当前状态（03:16）
+
+- `recoveries 15`，设备仍 diag300（hang-ms=300000），屏幕锁屏；mediaanalysisd 现为 **pid 4252**
+  （03:14:37 又一次 kickstart，`NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` 仍在 env）。
+- **已设置的调试环境变量（用户 launchd 域）**：`NATIVE_METAL_LOG_ALL_SUBMITS=1`、`NATIVE_METAL_DIAG_LOG=.../Data/tmp/nm-media.log`、
+  `NATIVE_METAL_DUMP_CS_DIR=.../Data/tmp/nm-cs`、`NATIVE_METAL_DIAG_MAX_KB=16384`、`NATIVE_METAL_DISABLE_CS_TPG_SPEC=1`。
+  收工前务必 `launchctl asuser 502 launchctl unsetenv <name>` 全部撤销，再决定是否刷回 replay60。
+- 注意：`nm-cs/` 里的 shader dump 已被后来进程覆盖/聚合（204 个文件），文件名是 `sh_<shader_va>.ir3/.txt`；
+  dump 是每 shader 一次（按 va 去重），不区分哪次提交。
+
+### 16.4 候选下一步（按证据强度）
+
+1. **看 83-dispatch 提交（fence 6310）的 dispatch 列表和 shader**：`nm-media.log` 在 03:14 被 rm 过、
+   pid 4252 尚未开始写新日志；等它下一轮提交后读日志（关着 TPG-SPEC 状态）→ 看 #3 的 83 条里的 kernel
+   （与开 TPG 版的 #4 应基本同构：Identity×56 + reduce_stitched×31 + TN×24 + NN×21）。
+2. 试其它 env 开关逐项排除：`NATIVE_METAL_DISABLE_CS_TILED`、`NM_V2_SMALL_TPG_SPEC=0`、`NM_V2_WGS_DIV_SPEC=0`、
+   `NM_V2_UBO_DIV_SPEC=0`、`NATIVE_METAL_DISABLE_SS6_INDIRECT_CONSTS`、`NM_V2_DISABLE_FP_CONFIG`、
+   `NATIVE_METAL_DISABLE_MULTI_DRAW`。
+3. 如果想看精确是哪条 shader：把 `nm-cs/*.txt`（fn/va/regs/pvt/thrsz）与 `nm-media.log` 的 dispatch 行按 va 关联，
+   逐个比对 83/99-dispatch 里 shader 的 flags（如 `flags=0x23f` vs `0x7f`）、rwBuf 位图、constlen 等
+   是否存在可疑差异（例如某 shader 的 constlen/ubo 溢出导致越界读）。
+4. 记住上游在 v0.15.0 之后 `NativeAdrenoMetalV2.mm` 没改过（`git log v0.14.0..HEAD -- …/NativeAdrenoMetalV2.mm` 为空），
+   上游只有 core/GpuScheduler 的“hangs the GPU loses its other jobs”机制（98b31398），不是渲染修复；所以不能指望直接 merge。
