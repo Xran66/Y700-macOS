@@ -1439,3 +1439,35 @@ workgroup 内的 wave 就无法同时驻留 → barrier 永远等不齐。Mesa �
   （`3b3cbff900, 3b3cc06d00, 3b3cc0f000, 3b3cc12f00, 3b3cc1ae00, 3b3cc0a200, 3b3cc15200, 3b3cc1c200, 3b3cc17c00, 3b3cc17f00, 3b3cc1ec00, 3b3cc15000`）。
 - 分析脚本：`.work/r14-regroup.py`、`r14-order11.py`、`r14-newshaders.py`、`r14-tpgspec-map.py`、`r14-suspects-loops.py`。
 - 设备：7 补丁 bundle，diag300，up ~47 min recoveries 8，无调试 env（nm-cs 仍是 r8 的旧 dump，可继续取）。
+## 31. 2026-12-25 07:55–08:05：12 个挂死嫌疑的特征比对（无循环内 barrier 的独特性）
+
+### 31.1 取回并分析了全部 12 个“挂死专属” TPG 变体
+
+- 12 个：`3b3cbff900 / 3b3cc06d00 / 3b3cc0f000`（reduce_stitched 99/106/114）、`3b3cc12f00`
+  （IdentityTranspose 65）、`3b3cc1ae00`（LUTGEMV_xReduce 39）、`3b3cc0a200`（Identity 16）、
+  `3b3cc15200 / 3b3cc1c200`（reduce_multiple_passes_axes_add 19）、`3b3cc17c00`、`3b3cc17f00`、
+  `3b3cc1ec00`、`3b3cc15000`。ir3+disasm 在 `.work/r14-sh_*.ir3 / .disasm.txt`。
+- 都无回边？不：`reduce_stitched` 类**有循环**（9 个 loop），`15200/1c200` 有 7 个 loop。
+  （§28 的 153-instr shader 无循环只适用于那个 shader。）
+- **bar.g 位置**：`3b3cbff900` 的 bar 在 913/1022（1022 在循环 914..1025 内），`3b3cc06d00` 972/1081、
+  `3b3cc0f000` 1044/1153 —— 与成功的 reduce_stitched TPG 变体（`3b3cee2300` 921/1030、
+  `3b3ce3cb00` 1079/1188、`3b3ce34700` 1018/1127）**结构完全同型**（bar 也在循环内、`br p0.x` 退出）。
+- `3b3cc15200/1c200` 的 bar 在 250/267/275，267 在循环 253..270 内，`br p0.x` 退出（p0.x = `cmps.u.lt p0.x, r0.y, r52.x`）。
+  **但 reduce_stitched 成功变体也同样**（`cmps.u.lt p0.x, r0.y, r49.x`）→ **不是差异**。
+  成功提交里的 `reduce_multiple_passes_axes_add` 变体只有 `3b3cc22200`（instrlen 18, 9 个 bar.g，无 bar 在循环内），
+  但“同函数名的成功变体没有 bar-in-loop”不足以定性（不同 kernel 参数）。
+- **结论：本轮没有找到能区分“挂死 / 成功”的结构性特征。** 12 个嫌疑都是 TPG 特化产物，而且
+  「TPG 特化本身」在之前成功的提交里也跑过（63/100/107/113/120/125/131/147 等），
+  「bar 在循环内」也在成功的 reduce_stitched 变体里出现过。**没有可下结论的差异**。
+
+### 31.2 继续排查的线索（给下一轮）
+
+- 12 个变体的**共同点**只有：都是 TPG 特化后「新生成」的（submit #10 成功后、#11 前生成的那 5 个 +
+  #11 前已有的 7 个）；且它们是「首次使用」的变体（cached PSO 第一次被 dispatch）。
+  之前成功的 TPG 变体是在成功提交里用过至少一次的。→ 怀疑点可以收敛到
+  **「TPG 特化后第一次 dispatch 的 PSO」** 在某个资源绑定/描述符层面是不是漏了什么。
+- 或回到镜像路径：**换上游 y700 的新 Mesa pin 41040220 整体重编**（已 fetch 到 WSL `/tmp/mesa-4104`，
+  但我们的 0001/0002/0004 补丁在它上面打不上，需先 rebase）；或先试
+  `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` + `NM_V2_SMALL_TPG_SPEC=0` 复核（§16/17 试过 TPG 关、
+  但只记录了卡点变成 83-dispatch）。
+- 状态（08:05）：设备 7 补丁 bundle、diag300、recoveries 8（up ~47 min 时）；无新实验。
