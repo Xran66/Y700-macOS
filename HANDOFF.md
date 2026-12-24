@@ -1101,3 +1101,20 @@ env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
   （Xcode/clangxx 已在 VM: `~/y700-work/clangxx-nostackcheck`），再跑 build_bundle_macos.py 产 bundle，
   通过现有刷机流程替换设备上的 `/System/Library/Extensions/NativeAdrenoMetal.bundle`，观察 recovery 是否停止。
 - 如果重编成本太高，也可以用 `macos_esp` 等现有工具先把 bundle 备份，再试。
+### 23.5 源码树已取到、补丁全部应用（04:23–04:26）
+
+- `git fetch --depth 1` 取到 pin `85fda3b` 的 Mesa 源码树：WSL `/tmp/mesa-src`（514 MB，HEAD=85fda3b…）。
+  GitLab 的 archive `.tar.gz` 被限流（HTTP 429 / Too Many Requests，18 B），git shallow fetch 成功；raw 单文件也可用。
+- 把 `native-metal/patches/mesa-a830/` 的 4 个补丁（从 /root 用 sudo cat 复制到 `/tmp/nm-patches/`）
+  和上游 y700 的 `0019-ir3-Let-the-fibers-that-left-a-loop-first-catch-up.patch` 都 `git apply` 到该树：
+  **7 个 hunk / 5 个补丁全部干净应用**（git status 显示 9 个文件被改：meson.build、freedreno_dev_info.h、freedreno_devices.py、
+  ir3_array_to_ssa.c、ir3_disk_cache.c、**ir3_legalize.c**、ir3_nir_opt_preamble.c、ir3_shader.c、cache_ops_aarch64.c）。
+- VM（macOS）可用 Python 3.9 / Xcode SDK（MacOSX26.5.sdk），但**没有 meson / ninja / pkg-config**；
+  WSL 上也没有 meson（python3.12）。`tools/build_mesa_macos.py` 的用法：
+  `python3 tools/build_mesa_macos.py --out-root build/mesa-arm64e --mesa-src /tmp/mesa-src --sdk <SDK>`（需要 meson+ninja）。
+- 下一步：在 macOS VM 上 `python3 -m pip install --user meson ninja`（或有网络问题则换 pipx/brew），
+  把 /tmp/mesa-src 拷到 VM（tar 经 base64 或 wsl→/mnt 中转），跑 build_mesa_macos.py 生成 arm64e 静态库，
+  再 `build_bundle_macos.py --mesa-src … --mesa-build build/mesa-arm64e --out …` 出带修复的 NativeAdrenoMetal.bundle，
+  备份当前 bundle 后用现有刷机流程替换，观察 recovery 是否停止。若成功，把 0019 补丁加入
+  `native-metal/patches/mesa-a830/`（命名 0005-…）并提交。
+- **注意**：构建/上机还没做，因此 P0 仍“根因已定位、修复未验证”。
