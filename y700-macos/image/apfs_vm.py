@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 import tomllib
 from pathlib import Path
 
@@ -211,7 +212,8 @@ def initramfs(tools, script, path, binaries=None):
     """BINARIES: {guest path: host program} to add; they may use only the C library tar's own libraries bring."""
     root = path.with_suffix('.d')
     if root.exists():
-        shutil.rmtree(root)
+        # Park stale throwaway roots instead of deleting them (batch-delete-guard friendly).
+        root.rename(root.with_name(f'{root.name}.stale-{time.time_ns()}'))
     for directory in ('bin', 'dev', 'proc', 'sys', 'tmp', 'm', 'usr/bin'):
         (root / directory).mkdir(parents=True, exist_ok=True)
     busybox = shutil.which('busybox')
@@ -233,7 +235,7 @@ def initramfs(tools, script, path, binaries=None):
     with open(path, 'wb') as out:
         subprocess.run(['cpio', '--quiet', '-o', '-H', 'newc', '-R', '0:0', '-0'], cwd=root, input=listing,
                        stdout=out, check=True)
-    shutil.rmtree(root)
+    root.rename(root.with_name(f'{root.name}.done-{time.time_ns()}'))
     return path
 
 

@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 SUPPORT = Path(__file__).resolve().parent
@@ -412,7 +413,16 @@ def main():
     kernel = build / 'builder/out/k27/kernel.macho'
     base = build / 'driver-inputs/desktop_collection.bin'
     local = lambda path: build / Path(path).relative_to(CONTAINER_BUILD)  # noqa: E731
-    with tempfile.TemporaryDirectory(dir=build) as temp:
+    class _ParkedTemp:
+        def __init__(self, parent):
+            self._path = Path(tempfile.mkdtemp(dir=parent))
+        def __enter__(self):
+            return str(self._path)
+        def __exit__(self, *exc):
+            if self._path.exists():
+                self._path.rename(self._path.with_name(f'{self._path.name}.parked-{time.time_ns()}'))
+            return False
+    with _ParkedTemp(build) as temp:
         staging = Path(temp)
         routed = staging / 'desktop_collection.ir0.bin'
         subprocess.run([sys.executable, XHCI_ABI, 'route-ir0', base, routed], check=True)

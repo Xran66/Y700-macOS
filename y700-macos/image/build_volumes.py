@@ -29,6 +29,7 @@ import re
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 
 from apfs_vm import HERE, Tools, job, q, run, volume_job
@@ -250,7 +251,16 @@ def main():
     if args.recipe:
         recipe['base'] = args.recipe.parent
     tools = Tools(work, args.release, args.kernel)
-    with tempfile.TemporaryDirectory(dir=work) as tmpdir:
+    class _ParkedTemporaryDirectory:
+        def __init__(self, parent):
+            self._path = Path(tempfile.mkdtemp(dir=parent))
+        def __enter__(self):
+            return str(self._path)
+        def __exit__(self, *exc):
+            if self._path.exists():
+                self._path.rename(self._path.with_name(f'{self._path.name}.parked-{time.time_ns()}'))
+            return False
+    with _ParkedTemporaryDirectory(work) as tmpdir:
         tmp = Path(tmpdir)
         if args.volume == 'Disk':
             disk = tmp / 'disk.img'
