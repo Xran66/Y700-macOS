@@ -1033,3 +1033,11 @@ AIR 控制流优化（§19/20）、以及“全进程一大轮 submit”（§15�
 - recoveries 23（04:05 的 6478；fence 6509 的 recovery 24 预计 04:12 左右），diag300（hang-ms=300000），
   mediaanalysisd **pid 5794**，env：LOG_ALL_SUBMITS、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、`NM_V2_DISABLE_INLINE_COMMIT=1`
   （CS_MAX_PER_CB、NM_AIR_*、CS_TILED、TPG_SPEC 已 unset）。屏幕锁屏。
+### 22.2 recovery 24 确认（04:12）
+
+`recoveries 24`，`[8922.724886] watchdog: no progress (detail 0x1ab0000196c), fence 6508 of 6510 submitted,
+RBBM 00ec1405/00000008`；`[8922.725202] culprit slot 26 mediaanalysisd fence 6509; skipped 1;
+jobs in flight replayed: 1 (fences 6510-6510): 4:loginwindow x1` → 就是 pid 5794 的 submit #10（99 dispatch）。
+inline commit 关闭**不修**。截至此，已试的 6 组开关（TPG 特化、CS_TILED、AIR 控制流、CS_MAX_PER_CB=50、inline commit，
+加 §12 的窗口）全部证伪。设备 04:12：recoveries 24，diag300，mediaanalysisd pid 5794，
+env 仍含 `NM_V2_DISABLE_INLINE_COMMIT=1` 及四个诊断变量。
