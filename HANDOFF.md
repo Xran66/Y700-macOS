@@ -797,3 +797,62 @@ regs=F/H shared=N pvt=… wg=… rr=… uboMask=… rwBuf=… descVa=0x…`；`C
   `NATIVE_METAL_DIAG_LOG=…/Data/tmp/nm-media.log`、`NATIVE_METAL_DUMP_CS_DIR=…/Data/tmp/nm-cs`、
   `NATIVE_METAL_DIAG_MAX_KB=16384`。日志刚起头（3 行）→ **等它下一次提交后读完整日志**，看提交 #4 的 dispatch 序列尾，
   找出 `fence 6259`（第 10 次 recovery 的 culprit）对应的那条 kernel。
+## 15. 2026-12-25 02:57–03:02：完整提交日志（3250 行）→ 每一轮都卡在“99 个 dispatch”的提交上
+
+### 15.1 完整日志取回
+
+`NATIVE_METAL_DIAG_MAX_KB=16384` 生效后，mediaanalysisd（pid 3201）的 `nm-media.log` 长到 **817,897 B / 3250 行**
+（30 个 PRE-SUBMIT、3064 条 CS-DISPATCH）。串口 base64 gzip（28,671 B → 38,228 b64 chars）回传主机，
+存于 `.work/r8-nm-media-full.log`（原 `.work/r8-nm-media-full.log.gz` / `.work/r8-b64full.txt`），
+解析脚本 `.work/r8-parse-log2.py`，结果 `.work/r8-subs.json`。
+
+### 15.2 每轮提交的循环形状（同一条程序反复重试）
+
+`PRE-SUBMIT #n draws=0 dispatches=N`；CS-DISPATCH 行在相应 PRE-SUBMIT **之前**打印（编码期）。
+一个“轮次”约 9 个提交（#4–#11 / #18–#26 两轮几乎逐 dispatch 相同）：
+
+| 轮内 | PRE | dispatch 数 | 主要 kernel |
+|---|---|---|---|
+| a | #4/#19 | 83 | ndArrayIdentity×56, reduce_stitched×31, f16MatrixMultiplyTN×24, NN_unaligned×21 |
+| b | #5/#20 | 101 | reduce_stitched×26, Identity×26, NT_unaligned×24, TN×12 |
+| c | #6/#21 | 88 | reduce_stitched×26, TN×24, NT×14, Identity×13 |
+| d | #7/#22 | 103 | Identity×35, NT×22, reduce_stitched×16, LUTGEMV×12 |
+| e | #8/#23 | 106 | Identity×795(!), NN_unaligned×24, reduce_stitched×18, NT×12 |
+| f | #9/#24 | 864 | Identity×795, NN_unaligned×24, reduce_stitched×18, NT×12, **ndArrayConvolution2D×6** |
+| g | #10/#25 | 86 | NN_unaligned×36, reduce_stitched×26, Identity×14, **Conv2D×9** |
+| h | #11/#26 | 99 | NN_unaligned×36, Identity×31, reduce_stitched×15, **Conv2D×9**, IdentityTranspose×4, reduce_multiple_passes_axes_add×2, LUTGEMV_xReduce×2 |
+| i | #12/#27 | 2 | reduce_multiple_passes_axes_add×1, ndArrayIdentity×1 → **submit 失败** |
+
+- 两轮中 **h 的 99 个 dispatch 序列逐条相同**（Compare-Object diff=0）。
+- **recovery 的 culprit fence 正是 h**：recovery 12（02:56:20，dmesg uptime 4367.17，`fence 6270 of 6272 submitted`，
+  `culprit slot 26 mediaanalysisd fence 6271`）= 进 submit #11 → 其 fence 6271；recovery 11（02:51:30）culprit fence 6261。
+- h 之后的 **#12/#13（和 #27/#28）submit 返回 `rc=-2`、`detail=submit_ibs failed: IoKitError { method: 5, status: -536870187 }`**。
+  `-536870187 = 0xE00002D5 = kIOReturnBusy`（`adreno830/NativeAdrenoPublish.h:543` 有 0xe00002d5u → "Busy"）——
+  即 GPU 在恢复/忙状态下拒绝提交，**不是**新的错误码。随后 #14–#18 都是 `dispatches=0`、fence 仍 6271 的空 submit
+  （等恢复），#18 之后整轮重来（fence 6280→6287 同一序列，再次 h 处卡）。
+- **h 里有 `ndArrayConvolution2D` 9 个 + Identity/GEMM 等，全部 `pvt=0/0/0 shared=0`**；
+  该段还有几条 `CS-TPG-SPEC … pvt=512->0`、`instr=N->M`、`regs=N->M` 的特化日志
+  （例：`CS-TPG-SPEC fn=reduce_stitched tpg=(4,128,1) … regs=12->13 pvt=512->0 instr=120->99`）。
+- 证据指向：**h 这条 command buffer 的 99 个 dispatch 里有一条 Shader 不完成**；前 7 个提交（83…106→864→86）都正常退役。
+  但 f（864 dispatch，含 Conv2D×6）和 e（106，含 Identity×795）都过了，说明不是 “dispatch 太多”，
+  而是 h 中某条 kernel 的特定调用（grid/tpg/参数/shader 特化）触发。
+
+### 15.3 已做的实验（正在进行）
+
+- 03:02：给 mediaanalysisd 注入 `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1`（源码 `NativeAdrenoMetalV2.mm:23601`，
+  关掉 compute 的 threadgroup-size 特化 → 不再生成 `CS-TPG-SPEC` 的变体），`kickstart -k` → pid 3664，
+  `ps eww` 确认继承。recoveries 当时 13。**观察它是否还卡在 h**。
+- 其他相关开关（供后续对照）：`NATIVE_METAL_DISABLE_CS_TILED`（46652）、`NM_V2_SMALL_TPG_SPEC`、
+  `NM_V2_WGS_DIV_SPEC`（23614）、`NM_V2_UBO_DIV_SPEC`（34462）、`NM_DISABLE_CS_SUBGROUP_TPG_W64`（23606）、
+  `NATIVE_METAL_DISABLE_SS6_INDIRECT_CONSTS`、`NATIVE_METAL_DISABLE_MULTI_DRAW`。
+- **注意：做完实验必须 `launchctl asuser 502 launchctl unsetenv <name>` 撤销这些 debug 变量**
+  （现在已设置：LOG_ALL_SUBMITS、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB、DISABLE_CS_TPG_SPEC）。
+  当前设备是 diag300 内核（hang-ms=300000），recoveries 13，屏幕锁屏。
+
+### 15.4 下一步线索
+
+1. 等 TPG-SPEC 关闭后的结果：若还卡在同一提交（99 dispatch），再看 `nm-cs/` 里 h 的 shader dump
+   （每个 shader 只有 `sh_<va>.txt` 头 + `.ir3` 字节码；需要能读 IR3 的工具，或对比 h 的 shader 与上轮成功的）；
+2. 若 TPG-SPEC 是关键，回顾 `_specializedPipelineForThreadsPerThreadgroup` 的 pvtmem 计算
+   （`pvt=512->0` 异常，可能把 per-item pvtmem 从 512 清 0 导致越界/死循环）；
+3. 也可从 h 里 9 个 `ndArrayConvolution2D` 的 grid/tpg（16,24,1)/(128,1,1) 与 instrlen 38/53/… 入手。
