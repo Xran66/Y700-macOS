@@ -691,3 +691,60 @@ console 里仍出现 `gpu hang snapshot 1/3: watchdog: no progress (detail <rptr
   diag300 只用于诊断，**不应长期使用**；回退到 replay60 只需刷 `macos_esp_replay60.img`
   （sha `053e8a89…`，bootarg 60000），或原始 `macos_esp_orig60.img`（`56adc553…`）/
   `macos_esp_fixedcopy.img`（`1a2a901d…`，原版 image32）。
+## 13. 2026-12-25 02:20–02:37：给 mediaanalysisd 注入 NativeMetal 诊断开关（通往“哪条 kernel 卡死”的第一步）
+
+设备仍是 §12 的 diag300（`sm8750-gpu-hang-ms=300000`），本段只做诊断，没有新内核。
+
+### 13.1 打开 GPU 客户端诊断（有效）
+
+`sysctl -w machdep.sm8750_gpu_diagnostics=1` 成功（0→1）。console 立刻出现每秒/每 30 秒的
+`Sm8750Gpu: gpu clients … / gpu va/map … / gpu va/sizes …` 行：
+
+- `gpu clients 22 (peak 25, refused for want of a slot 0): 0:WindowServer 350M 4:loginwindow 111M 5:NeteaseMusic H 0M 6:mediaanalysisd 175M`
+- `gpu va/map … 6:mediaanalysisd 175/7168M pk7168 210o 44kr`
+- 另有 `gpu call failed: mediaanalysisd[1970] slot 6 CloseQueue -> 0xe00002c2 (BadArgument)`
+  和 `process mediaanalysisd[1970] crossed thread count high watermark (32)`——mediaanalysisd 反复重建/超线程。
+- 这是可反复用的：命令是 `sudo sysctl -w machdep.sm8750_gpu_diagnostics=1`（只影响诊断输出，不是修复）。
+
+### 13.2 关键证据：提交数停住 → 某条 compute shader 不完成
+
+同一窗口 `nv2-pass-emit` 的日志（mediaanalysisd，org.unixnu.nativemetal）：
+submits 64（02:01:28）→ 256 → 512 → … → 1792（02:07:09）→ **2048（02:07:15）后不再增长**；
+之后约 300 s 到点，watchdog 报 `watchdog: no progress`，culprit slot 17（或 slot 4，槽位会变）mediaanalysisd。
+即 **CP 被一条长时间不完成的 compute shader 卡住**（RBBM bit22=1，FSR 0x400 是 FORMAT 字段非故障位）。
+这与 §12 的“窗口一到就恢复”一致：不是超时太短，是 dispatch 永不完成。
+
+### 13.3 给 mediaanalysisd 注入 NativeMetal 调试开关（可行）
+
+- NativeMetal 有一批 `getenv()` 开关；与本问题有关的：
+  `NATIVE_METAL_LOG_ALL_SUBMITS=1`（每次提交打 `PRE-SUBMIT`）、
+  `NATIVE_METAL_DIAG_LOG=<path>`（`nm_v2_diag_logf` 的落盘路径）、
+  `NATIVE_METAL_DIAG_MAX_KB`（64..16384）、`NATIVE_METAL_DUMP_CS_DIR=<dir>`（把每个 compute shader 的
+  IR3 字节码与 `sh_<va>.txt`（fn 名、grid、tpg、regs、shared、pvt、flags）落到目录，最多 512 个）、
+  `NM_V2_PROFILE_KERNELS=1`（退出时 stderr 打 kernel 名的耗时表）。
+- **注入方法（实测有效）**：
+  `launchctl asuser 502 launchctl setenv NATIVE_METAL_LOG_ALL_SUBMITS 1`
+  `launchctl asuser 502 launchctl setenv NATIVE_METAL_DIAG_LOG <path>`
+  `launchctl asuser 502 launchctl setenv NATIVE_METAL_DUMP_CS_DIR <dir>`
+  然后 `launchctl kickstart -k gui/502/com.apple.mediaanalysisd`（或 kill -9 让 launchd 重拉）。
+  重启后的进程 `ps eww -p <pid>` 能看到这些变量——**launchd 只在进程重启时继承 setenv 的值**。
+  （launchctl print gui/502/com.apple.mediaanalysisd 可看 state/program；状态为 not running 时
+  `launchctl kickstart` 能拉起；重启后进程是 xran 用户、PPID launchd。）
+- **沙盒会拒绝写文件**（实测）：把日志写到 `/private/tmp/nm-media.log` 或 `/private/var/tmp/nm-media.log`
+  时，`dmesg` 出现
+  `Sandbox: mediaanalysisd(2503) deny(1) file-write-create /private/tmp/nm-media.log`
+  （同样拒绝 `/private/tmp/nm-cs`），文件永远不会出现。选项只有：
+  1) 写到 **容器可写目录**：`/Users/xran/Library/Containers/com.apple.mediaanalysisd/Data/tmp/`
+     （`ls` 可见该目录、是 xran 自己的；从 console 看 `pwd` 里还曾有 MPSGraph 的
+     `com.apple.MetalPerformanceShadersGraph/mpsgraph-<pid>-<time>` 目录）；
+  2) 或依赖 stderr（launchd 的 StandardErrorPath 未设，不落盘）。
+- 本次已把 `NATIVE_METAL_DIAG_LOG`/`NATIVE_METAL_DUMP_CS_DIR` 改到容器目录（`.../Data/tmp/nm-media.log`、
+  `.../Data/tmp/nm-cs`），dmesg 不再出现 deny。**但重启后的 mediaanalysisd（pid 2691）处于空闲
+  （0% CPU，未再提交），诊断文件尚未生成**——要等它下一次接任务才会写出。下一步：等/触发它工作后读
+  `nm-media.log`（PRE-SUBMIT 里带 draws/dispatches）与 `nm-cs/sh_*.txt`（记录卡死前最后提交的 shader 名/参数），
+  定位是哪个 kernel。
+- 诊断开关的注意事项：`NATIVE_METAL_DIAG_LOG` 的 `nm_v2_diag_logf` 有 64 MiB 上限（`NATIVE_METAL_DIAG_MAX_KB`），
+  且 `sBytesWritten` 先打 stderr；`NATIVE_METAL_DUMP_CS_DIR` 最多 512 个 shader。用完必须
+  `launchctl asuser 502 launchctl unsetenv <name>` 撤销（别把这些调试环境变量留在会话里）。
+- 另：`sysctl -n machdep.sm8750_gpu_recovery` 当前仍是指纹 `recoveries 8 watchdog 8`（第 8 次在 02:29），
+  之后因为 mediaanalysisd 被重启后空闲，计数未再涨（`uptime 53 min`）。设备屏幕锁屏。
