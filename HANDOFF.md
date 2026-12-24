@@ -949,3 +949,21 @@ regs=F/H shared=N pvt=… wg=… rr=… uboMask=… rwBuf=… descVa=0x…`；`C
    例如给 mediaanalysisd 设 `MPSGRAPH_...` 之类未知；或 system 偏好 `com.apple.coremedia`。但先别动别人设置。
 4. 若要恢复温和状态：`launchctl asuser 502 launchctl unsetenv NATIVE_METAL_DISABLE_CS_TILED`（以及 §16.3 其余），
    然后决定是否刷回 replay60（`macos_esp_replay60.img` sha 053e8a89…，bootarg 60000）或让 diag300 继续跑。
+## 19. 2026-12-25 03:31–03:36：控制流优化开关实验（第三组）——旧进程干扰 + 新进程待观察
+
+- 03:31:40 左右撤销 `NATIVE_METAL_DISABLE_CS_TILED`，设 `NM_AIR_DISABLE_STRUCTURED_CFG=1`、
+  `NM_AIR_DISABLE_STRUCT_TAIL=1`、`NM_AIR_NO_STRUCT_SWITCH=1`（`air_to_nir.cpp:14178/14288/14842`），
+  kickstart → **pid 4766**（`ps eww` 确认继承）。设备 bundle 里 `grep -a` 确认这三个名字都在
+  （`…/NativeAdrenoMetal` 里有 NM_AIR_* 的字串）。
+- **注意：`nm-media.log` 被 pid 4531 继续写**（03:32 时文件 619 B、5 行都是 pid=4531）：
+  CS_TILED 实验的 4531 在 recovery 17 之后仍活着并又提交了 `submit #83 rc=0 fence=6379`（0 dispatch）
+  → **recovery 18**（03:35，uptime 6668.08，watchdog no progress，detail 0x27b000018ea，
+  `culprit slot 26 mediaanalysisd fence 6379`）是 **4531 的**，不是新 pid 4766 的。
+- 4766 在 03:32 只做了一次调度（runs=13）但没有 GPU 提交（`grep -c pid=4766 nm-media.log` = 0），
+  仍是空转等待下一个任务。实验（AIR 控制流关闭）**尚未真正测到**。
+- 观察到：每次 `kickstart -k` 后旧进程若还持有未退役的 fence，它会继续把旧 fence 的 recovery 用完
+  （旧进程在 kill 前的在途提交仍然算数）；所以**每次做实验前要让设备处于 recoveries 稳定、旧进程没有在途提交的
+  干净状态**，或每次实验后记录“新 pid 是否真的写过日志”（`grep -c pid=<new>`）。
+- 当前（03:36）：recoveries 18，diag300（hang-ms=300000），mediaanalysisd pid 4766，
+  env：LOG_ALL_SUBMITS、DIAG_LOG、DUMP_CS_DIR、DIAG_MAX_KB=16384、**NM_AIR_DISABLE_STRUCTURED_CFG/STRUCT_TAIL/NO_STRUCT_SWITCH=1**
+  （CS_TILED、TPG_SPEC 已 unset）。屏幕锁屏。P0 未解决。
