@@ -33,7 +33,7 @@ struct BaudCode {
 constexpr BaudCode kBaudCodes[] = {{115200, 0x00},  {57600, 0x01},   {38400, 0x02},   {19200, 0x03},   {9600, 0x04},
                                    {230400, 0x05},  {250000, 0x06},  {460800, 0x07},  {500000, 0x08},  {720000, 0x09},
                                    {921600, 0x0a},  {1000000, 0x0b}, {1250000, 0x0c}, {2000000, 0x0d}, {3000000, 0x0e},
-                                   {4000000, 0x0f}, {1600000, 0x10}, {3200000, 0x11}, {3500000, 0x12}};
+                                   {4000000, 0x0f}, {1600000, 0x10}, {3200000, 0x11}, {3500000, 0x12}, {8000000, 0x15}};
 constexpr uint8_t kBaudCodeMax = 0x11;
 inline int baudCode(uint32_t baud)
 {
@@ -183,6 +183,22 @@ inline bool nvmName(char *out, size_t cap, uint8_t rom, uint16_t bid)
   if (bid == 0 || bid == 0xffff) return detail::put(out, cap, at, ".bin");
   return detail::put(out, cap, at, ".b") && detail::hex(out, cap, at, bid, 2);
 }
+inline bool rampatchNameWcn7861(char *out, size_t cap, uint8_t rom)
+{
+  size_t at = 0;
+  if (!cap) return false;
+  out[0] = 0;
+  return detail::put(out, cap, at, "brhbtfw") && detail::hex(out, cap, at, rom, 2) && detail::put(out, cap, at, ".tlv");
+}
+inline bool nvmNameWcn7861(char *out, size_t cap, uint8_t rom, uint16_t bid)
+{
+  size_t at = 0;
+  if (!cap) return false;
+  out[0] = 0;
+  if (!detail::put(out, cap, at, "brhbtnv") || !detail::hex(out, cap, at, rom, 2)) return false;
+  if (bid == 0 || bid == 0xffff) return detail::put(out, cap, at, ".bin");
+  return detail::put(out, cap, at, ".b") && detail::hex(out, cap, at, bid, 2);
+}
 
 // ------------------------------------------------------------------------------------------------------- firmware files
 // The rampatch is an ELF (".mbn", WCN7860) or a TLV patch; the NVM is a TLV file of tags. Download modes (btqca.h): 0 every segment
@@ -250,7 +266,7 @@ struct NvmInfo {
 };
 // Patches the tags in place. ibs / deepSleep: 1 set the bit (what Linux always does), 0 clear it, -1 leave the file's value. The
 // baud code is the speed the host will run at (Linux writes it unconditionally). Bounds as btqca's qca_tlv_check_data.
-inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSleep)
+inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSleep, bool wcn7861 = false)
 {
   NvmInfo r;
   if (n < 4) {
@@ -310,21 +326,37 @@ inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSle
       r.hci = true;
       r.hciBefore = d[0];
       r.baudBefore = d[1];
-      if (ibs == 1) d[0] = uint8_t(d[0] | 0x80u);
-      else if (ibs == 0) d[0] = uint8_t(d[0] & ~0x80u);
+      if (!wcn7861) {
+        if (ibs == 1) d[0] = uint8_t(d[0] | 0x80u);
+        else if (ibs == 0) d[0] = uint8_t(d[0] & ~0x80u);
+      }
       d[1] = baud;
       r.hciAfter = d[0];
       r.baudAfter = d[1];
     } else if (id == kTagDeepSleep) {
-      if (tagLen < 1) {
-        r.why = "the sleep tag is empty";
-        return r;
+      if (wcn7861) {
+        if (tagLen < 2) {
+          r.why = "WCN7861 sleep tag shorter than two bytes";
+          return r;
+        }
+        r.sleep = true;
+        r.sleepBefore = d[1];
+        if (deepSleep == 1) d[0] = uint8_t(d[0] | 0x01u);
+        else if (deepSleep == 0) d[0] = uint8_t(d[0] & ~0x01u);
+        if (ibs == 1) d[1] = uint8_t(d[1] | 0x01u);
+        else if (ibs == 0) d[1] = uint8_t(d[1] & ~0x01u);
+        r.sleepAfter = d[1];
+      } else {
+        if (tagLen < 1) {
+          r.why = "the sleep tag is empty";
+          return r;
+        }
+        r.sleep = true;
+        r.sleepBefore = d[0];
+        if (deepSleep == 1) d[0] = uint8_t(d[0] | 0x01u);
+        else if (deepSleep == 0) d[0] = uint8_t(d[0] & ~0x01u);
+        r.sleepAfter = d[0];
       }
-      r.sleep = true;
-      r.sleepBefore = d[0];
-      if (deepSleep == 1) d[0] = uint8_t(d[0] | 0x01u);
-      else if (deepSleep == 0) d[0] = uint8_t(d[0] & ~0x01u);
-      r.sleepAfter = d[0];
     }
     idx += 12 + tagLen;
   }
@@ -358,12 +390,14 @@ struct SetupIo {
   int (*fwSize)(void *ctx, const char *name, uint32_t *bytes) = nullptr;       // 0, or negative when the file is not there
   int (*fwRead)(void *ctx, const char *name, uint32_t offset, uint8_t *to, uint32_t n) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;
+  int (*periEvent)(void *ctx, uint8_t *typeOut, uint8_t *ev, size_t cap, unsigned timeoutMs) = nullptr;
 };
 struct SetupOptions {
   uint32_t operBaud = 3200000;          // 0 or 115200: stay at the initial speed
   bool peri = true;                     // the WCN7860 peripheral baud frame
   bool resetFirst = true;               // HCI_Reset at 115200 before the version (no answer is not fatal)
-  bool verifyBaud = true;               // read the version again at the new speed
+  bool verifyBaud = true;
+  bool wcn7861 = false;               // read the version again at the new speed
   int ibs = 0, deepSleep = 0;           // NVM bits: 1 set (Linux), 0 clear (the first bring-up: no in-band sleep to serve), -1 keep
   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
   unsigned commandMs = 3000, finalSegmentMs = 10000;
@@ -429,7 +463,7 @@ struct Setup {
   int waitFor(uint16_t opcode, CommandComplete &cc, unsigned timeoutMs)
   {
     r.lastOpcode = opcode;
-    for (unsigned tries = 0; tries < 64; ++tries) {
+    for (unsigned tries = 0; tries < 256; ++tries) {
       const int n = io.event(io.ctx, ev, sizeof ev, timeoutMs);
       if (n < 0) return kSetupTransport;
       if (n == 0) return kSetupTimeout;
@@ -488,6 +522,309 @@ struct Setup {
 };
 }  // namespace detail
 
+
+namespace detail {
+
+struct PeriState {
+  Setup &s;
+  uint8_t *scratch;
+  size_t scratchCap;
+  uint8_t pkt[260] = {};
+  bool supported = false;
+  bool sleeping = false;
+  uint8_t notifyMask = 0;
+
+  void recordNotify(int n)
+  {
+    if (n < 7 || pkt[0] != 0 || pkt[1] != 0xff || pkt[3] != 0xf0) return;
+    if (pkt[4] == 3 && pkt[5] == 0 && pkt[6] == 0) notifyMask |= (1u << 1);
+    if (pkt[4] == 3 && pkt[5] == 0 && pkt[6] == 3) notifyMask |= (1u << 2);
+    if (pkt[4] == 2 && pkt[5] == 1 && pkt[6] == 1) notifyMask |= (1u << 3);
+  }
+
+  // Handle controller-initiated IBS bytes (0xfd -> immediately reply 0xfc; 0xfe -> mark sleeping).
+  int handleIbs(uint8_t type)
+  {
+    if (type == kIbsWakeInd) {
+      sleeping = false;
+      const uint8_t ack = kIbsWakeAck;
+      return s.io.send(s.io.ctx, &ack, 1) ? kSetupTransport : kSetupOk;
+    }
+    if (type == kIbsSleepInd) {
+      sleeping = true;
+      return kSetupOk;
+    }
+    if (type == kIbsWakeAck) {
+      sleeping = false;
+      return kSetupOk;
+    }
+    return kSetupOk;
+  }
+
+  int wake()
+  {
+    const uint8_t b = kIbsWakeInd;
+    if (s.io.send(s.io.ctx, &b, 1)) return kSetupTransport;
+    for (unsigned tries = 0; tries < 128; ++tries) {
+      uint8_t type = 0;
+      const int n = s.io.periEvent(s.io.ctx, &type, pkt, sizeof pkt, 150);
+      if (n < 0) return kSetupTransport;
+      if (n == 0) return kSetupTimeout;
+      if (type == kIbsWakeAck) {
+        sleeping = false;
+        return kSetupOk;
+      }
+      if (isIbs(type)) {
+        const int hrc = handleIbs(type);
+        if (hrc) return hrc;
+        continue;
+      }
+      if (type == kH4PeriEvent) recordNotify(n);
+    }
+    return kSetupTimeout;
+  }
+
+  int request(const uint8_t *cmd, size_t len, uint32_t newBaud, bool waitReply, uint8_t &statusOut)
+  {
+    statusOut = 0xff;
+    if (sleeping) {
+      const int wrc = wake();
+      if (wrc) return wrc;
+    }
+    const uint16_t expOp = le16(cmd + 2);
+    const uint8_t expSub = cmd[5];
+    const uint8_t expSsid = len > 6 ? cmd[6] : 0;
+
+    if (newBaud) {
+      if (s.io.hostFlow(s.io.ctx, false)) return kSetupTransport;
+    }
+    if (s.io.send(s.io.ctx, cmd, len)) {
+      if (newBaud) s.io.hostFlow(s.io.ctx, true);
+      return kSetupTransport;
+    }
+    if (newBaud) {
+      if (s.io.drain(s.io.ctx, 100)) {
+        s.io.hostFlow(s.io.ctx, true);
+        return kSetupTransport;
+      }
+      s.io.sleepMs(s.io.ctx, 20);
+      const int brc = s.io.hostBaud(s.io.ctx, newBaud);
+      const int frc = s.io.hostFlow(s.io.ctx, true);
+      if (brc || frc) return kSetupTransport;
+      s.r.baud = newBaud;
+    }
+    if (!waitReply) return kSetupOk;
+
+    for (unsigned tries = 0; tries < 512; ++tries) {
+      uint8_t type = 0;
+      const int n = s.io.periEvent(s.io.ctx, &type, pkt, sizeof pkt, 3000);
+      if (n < 0) return kSetupTransport;
+      if (n == 0) return kSetupTimeout;
+      if (isIbs(type)) {
+        const int hrc = handleIbs(type);
+        if (hrc) return hrc;
+        continue;
+      }
+      if (type != kH4PeriEvent) continue;
+      if (n < 7 || pkt[0] != 0 || pkt[1] != 0xff || pkt[3] != 0xf0) continue;
+
+      recordNotify(n);
+
+      if (expOp == 0xfff1u && expSub == 0 && n >= 9 && pkt[4] == 0 && le16(pkt + 7) == 0xfff1u) {
+        statusOut = pkt[5];
+        return kSetupOk;
+      }
+      if (n < 10 || pkt[4] != 1 || le16(pkt + 6) != expOp || pkt[9] != expSub) continue;
+      if (expOp == 0xfff0u) {
+        if (n < 11 || pkt[10] != expSsid) continue;
+        if (expSub == 5) {
+          supported = (pkt[8] == 0) && n >= 24 && le32(pkt + 11) == 0x21u && le16(pkt + 17) == 0x200u &&
+                      le32(pkt + 19) == 0x40210200u;
+        }
+      }
+      statusOut = pkt[8];
+      return kSetupOk;
+    }
+    return kSetupTimeout;
+  }
+
+  int waitNotify(unsigned notifyKind)
+  {
+    const uint8_t bit = uint8_t(1u << notifyKind);
+    if (notifyMask & bit) return kSetupOk;
+    for (unsigned tries = 0; tries < 512; ++tries) {
+      uint8_t type = 0;
+      const int n = s.io.periEvent(s.io.ctx, &type, pkt, sizeof pkt, 3000);
+      if (n < 0) return kSetupTransport;
+      if (n == 0) return kSetupTimeout;
+      if (isIbs(type)) {
+        const int hrc = handleIbs(type);
+        if (hrc) return hrc;
+        continue;
+      }
+      if (type != kH4PeriEvent) continue;
+      recordNotify(n);
+      if (notifyMask & bit) return kSetupOk;
+    }
+    return kSetupTimeout;
+  }
+
+  int downloadFile(const char *name, unsigned kind)
+  {
+    uint32_t size = 0;
+    if (s.io.fwSize(s.io.ctx, name, &size)) return kSetupNoFile;
+    if (size < 24 || size > 65536) return kSetupBadFile;
+
+    uint8_t head[24] = {};
+    if (s.io.fwRead(s.io.ctx, name, 0, head, sizeof head)) return kSetupBadFile;
+    if (kind == 2) {
+      if (head[0] != 0x7f || head[1] != 'E' || head[2] != 'L' || head[3] != 'F' || head[4] != 1 || head[5] != 1)
+        return kSetupBadFile;
+    } else {
+      const uint8_t expectType = kind == 1 ? 2 : 1;
+      if (head[0] != expectType || (le32(head) >> 8) != size - 4) return kSetupBadFile;
+      if (kind == 0 && (le16(head + 16) != 0x21u || le16(head + 18) != 0x200u || head[14] != 3)) return kSetupBadFile;
+    }
+
+    uint8_t *nvmCopy = nullptr;
+    if (kind == 1) {
+      if (size > scratchCap) return kSetupBadFile;
+      if (s.io.fwRead(s.io.ctx, name, 0, scratch, size)) return kSetupBadFile;
+      for (size_t off = 4; off < size;) {
+        if (size - off < 12) return kSetupBadFile;
+        const uint16_t tag = le16(scratch + off);
+        const uint16_t tlen = le16(scratch + off + 2);
+        if (tlen > size - off - 12 || ((tag == 17 || tag == 27) && tlen < 2)) return kSetupBadFile;
+        if (tag == 17) scratch[off + 13] = 0x15u;
+        if (tag == 27) scratch[off + 13] |= 0x01u;
+        off += 12 + tlen;
+      }
+      nvmCopy = scratch;
+    }
+
+    uint8_t cmd[kSegmentMax + 8] = {0x31, 0x00, 0xf0, 0xff, 0x00, 0x06, uint8_t(kind == 2 ? 3 : 0), 0x00};
+    for (uint32_t off = 0; off < size;) {
+      const uint32_t len = (size - off > kSegmentMax) ? kSegmentMax : (size - off);
+      cmd[4] = uint8_t(len + 3);
+      cmd[7] = uint8_t(len);
+      if (nvmCopy) {
+        for (uint32_t i = 0; i < len; ++i) cmd[8 + i] = nvmCopy[off + i];
+      } else {
+        if (s.io.fwRead(s.io.ctx, name, off, cmd + 8, len)) return kSetupBadFile;
+      }
+      const bool wait = (kind == 1) || (off + len == size);
+      uint8_t st = 0;
+      const int rc = request(cmd, len + 8, 0, wait, st);
+      if (rc) return rc;
+      if (wait && st != 0) {
+        s.r.lastStatus = st;
+        return kSetupStatus;
+      }
+      off += len;
+    }
+    return kSetupOk;
+  }
+
+  int run()
+  {
+    static constexpr uint8_t kCmdVersion[] = {0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x00};
+    static constexpr uint8_t kCmdBaud8M[] = {0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, 0x15};
+    static constexpr uint8_t kCmdArbitrate[] = {0x31, 0x00, 0xf0, 0xff, 0x03, 0x08, 0x00, 0x00};
+    static constexpr uint8_t kCmdReset[] = {0x31, 0x00, 0xf1, 0xff, 0x01, 0x03};
+    static constexpr uint8_t kCmdTme[] = {0x31, 0x00, 0xf0, 0xff, 0x03, 0x08, 0x03, 0x00};
+    static constexpr uint8_t kCmdTmeVersion[] = {0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x03};
+    static constexpr uint8_t kCmdActivate[] = {0x31, 0x00, 0xf1, 0xff, 0x03, 0x00, 0x01, 0x01};
+    static constexpr uint8_t kPeriPatched = 0x17;
+
+    uint8_t st = 0;
+    s.announce(kStepPeriBaud, "WCN7861: wake + version + 8 Mbps");
+    int rc = wake();
+    if (rc) return rc;
+
+    supported = false;
+    rc = request(kCmdVersion, sizeof kCmdVersion, 0, true, st);
+    if (rc) return rc;
+    if (st != 0 || !supported) {
+      s.r.lastStatus = st;
+      return kSetupBadReply;
+    }
+
+    rc = request(kCmdBaud8M, sizeof kCmdBaud8M, 8000000u, true, st);
+    if (rc) return rc;
+    if (st != 1) {
+      s.r.lastStatus = st;
+      return kSetupBaud;
+    }
+
+    s.announce(kStepPeriBaud, "WCN7861: arbitrate + peri patch/NVM + reset");
+    rc = request(kCmdArbitrate, sizeof kCmdArbitrate, 0, true, st);
+    if (rc) return rc;
+    if (st == 0) {
+      notifyMask &= uint8_t(~(1u << 1));
+      rc = downloadFile("brhperifw20.tlv", 0);
+      if (rc) return rc;
+      rc = downloadFile("brhperinv20.bin", 1);
+      if (rc) return rc;
+      rc = request(kCmdReset, sizeof kCmdReset, 0, true, st);
+      if (rc) return rc;
+      if (st != 0) {
+        s.r.lastStatus = st;
+        return kSetupStatus;
+      }
+      rc = waitNotify(1);
+      if (rc) return rc;
+    } else if (st != kPeriPatched) {
+      s.r.lastStatus = st;
+      return kSetupStatus;
+    }
+
+    s.announce(kStepPeriBaud, "WCN7861: TME-L select + version + tmel_peach_20.elf");
+    rc = wake();
+    if (rc) return rc;
+    rc = request(kCmdTme, sizeof kCmdTme, 0, true, st);
+    if (rc) return rc;
+    if (st == 0 || st == kPeriPatched) {
+      const bool tmePatched = (st == kPeriPatched);
+      supported = false;
+      rc = request(kCmdTmeVersion, sizeof kCmdTmeVersion, 0, true, st);
+      if (rc) return rc;
+      if (st != 0 || !supported) {
+        s.r.lastStatus = st;
+        return kSetupBadReply;
+      }
+      if (!tmePatched) {
+        notifyMask &= uint8_t(~(1u << 2));
+        rc = downloadFile("tmel_peach_20.elf", 2);
+        if (rc) return rc;
+        s.announce(kStepPeriBaud, "WCN7861: waiting for TME-L ready notification");
+        rc = waitNotify(2);
+        if (rc) return rc;
+      }
+    } else if (st != 5 && st != 6) {
+      s.r.lastStatus = st;
+      return kSetupStatus;
+    }
+
+    s.announce(kStepPeriBaud, "WCN7861: activate BT subsystem");
+    notifyMask &= uint8_t(~(1u << 3));
+    rc = request(kCmdActivate, sizeof kCmdActivate, 0, true, st);
+    if (rc) return rc;
+    if (st == 0) {
+      s.announce(kStepPeriBaud, "WCN7861: waiting for BT activation notification");
+      rc = waitNotify(3);
+      if (rc) return rc;
+    } else if (st != kPeriPatched) {
+      s.r.lastStatus = st;
+      return kSetupStatus;
+    }
+
+    (void)wake();
+    return kSetupOk;
+  }
+};
+
+}  // namespace detail
+
 inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, uint8_t *nvmBuffer, size_t nvmCap)
 {
   if (!io.send || !io.drain || !io.event || !io.hostBaud || !io.hostFlow || !io.sleepMs || !io.fwSize || !io.fwRead || !nvmBuffer)
@@ -496,7 +833,13 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   CommandComplete cc;
   int e;
 
-  if (o.resetFirst) {
+  if (o.wcn7861) {
+    if (!io.periEvent) return s.fail(kStepPeriBaud, kSetupArgument);
+    s.announce(kStepPeriBaud, "WCN7861 Brahma v2 peripheral setup (8 Mbps + peri patch/NVM + TME-L + activate)");
+    detail::PeriState ps{s, nvmBuffer, nvmCap};
+    e = ps.run();
+    if (e) return s.fail(kStepPeriBaud, e);
+  } else if (o.resetFirst) {
     s.announce(kStepReset0, "HCI_Reset at 115200 (does the ROM answer?)");
     e = s.command(cmdPlain(s.frame, sizeof s.frame, kOpReset), kOpReset, cc, o.commandMs);
     if (e == kSetupTransport || e == kSetupArgument) return s.fail(kStepReset0, e);
@@ -511,8 +854,10 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
 
   const uint32_t target = o.operBaud ? o.operBaud : 115200u;
   const int code = baudCode(target);
-  if (code < 0 || code > kBaudCodeMax) return s.fail(kStepBaud, kSetupArgument);
-  if (target != 115200u) {
+  const int maxBaudCode = o.wcn7861 ? 0x15 : int(kBaudCodeMax);
+  if (code < 0 || code > maxBaudCode) return s.fail(kStepBaud, kSetupArgument);
+  // WCN7861 Brahma v2 already switched UART to 8 Mbps during peripheral setup; sending 0xfc48 silences the controller.
+  if (target != 115200u && !o.wcn7861) {
     if (o.peri) {
       s.announce(kStepPeriBaud, "WCN7860: in-band wake, then the peripheral baud frame");
       const uint8_t wake = kIbsWakeInd;
@@ -541,7 +886,7 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   }
 
   s.announce(kStepRampatch, "the rampatch, read from the firmware partition");
-  if (!rampatchName(r.rampatch, sizeof r.rampatch, r.version.romCode)) return s.fail(kStepRampatch, kSetupArgument);
+  if (!(o.wcn7861 ? rampatchNameWcn7861(r.rampatch, sizeof r.rampatch, r.version.romCode) : rampatchName(r.rampatch, sizeof r.rampatch, r.version.romCode))) return s.fail(kStepRampatch, kSetupArgument);
   uint32_t bytes = 0;
   if (io.fwSize(io.ctx, r.rampatch, &bytes)) return s.fail(kStepRampatch, kSetupNoFile);
   {
@@ -561,15 +906,15 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   if (!r.boardIdRead) r.boardId = 0;
 
   s.announce(kStepNvm, "the NVM, read from the firmware partition and patched");
-  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId)) return s.fail(kStepNvm, kSetupArgument);
+  if (!(o.wcn7861 ? nvmNameWcn7861(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId) : nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId))) return s.fail(kStepNvm, kSetupArgument);
   if (io.fwSize(io.ctx, r.nvm, &bytes)) {
-    if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, 0)) return s.fail(kStepNvm, kSetupArgument);
+    if (!(o.wcn7861 ? nvmNameWcn7861(r.nvm, sizeof r.nvm, r.version.romCode, 0) : nvmName(r.nvm, sizeof r.nvm, r.version.romCode, 0))) return s.fail(kStepNvm, kSetupArgument);
     r.nvmFallback = true;
     if (io.fwSize(io.ctx, r.nvm, &bytes)) return s.fail(kStepNvm, kSetupNoFile);
   }
   if (bytes > nvmCap || !bytes) return s.fail(kStepNvm, kSetupBadFile);
   if (io.fwRead(io.ctx, r.nvm, 0, nvmBuffer, bytes)) return s.fail(kStepNvm, kSetupBadFile);
-  r.nvmInfo = patchNvm(nvmBuffer, bytes, uint8_t(code), o.ibs, o.deepSleep);
+  r.nvmInfo = patchNvm(nvmBuffer, bytes, uint8_t(code), o.ibs, o.deepSleep, o.wcn7861);
   if (!r.nvmInfo.ok) return s.fail(kStepNvm, kSetupBadFile);
   r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);
   e = s.download(r.nvm, bytes, r.nvmPlan, nvmBuffer);

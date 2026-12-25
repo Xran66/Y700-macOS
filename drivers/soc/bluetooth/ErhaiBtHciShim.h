@@ -109,6 +109,13 @@ struct ErhaiBtHciShim {
   uint64_t lastLeMaskFrom = 0;
   uint64_t lastLeMaskTo = 0;
   uint64_t vscCount = 0;
+  uint16_t lastVscOp = 0;
+  uint8_t lastVscPlen = 0;
+  uint8_t lastVscP[6] = {};
+  uint8_t lastVscStatus = 0;
+  uint8_t lastVscEvLen = 0;
+  uint16_t lastTxOp = 0;
+  uint8_t lastTxPlen = 0;
   uint64_t leAclPbFixed = 0;
   uint64_t leReadySynth = 0;
 
@@ -1075,12 +1082,38 @@ struct ErhaiBtHciShim {
         evLen = 7u;
       }
       break;
+    case 0xfce2u:  // Broadcom Olympic VSCs (e.g. sub 0x42 DisableDiagDebugEventWakeUpAP) use _BCM_ByteStreamEventParser,
+    case 0xfc4du:  // which drops hlCb and stalls bluetoothd for 15s (VSCommandStall/247) if fewer than 2 bytes follow status.
+    case 0xfd1bu:
+    case 0xfd21u:
+    case 0xfe07u:
+    case 0xfe64u:
+      ev[6] = 0x01u;  // Unknown HCI Command with >= 2 echoed/zero bytes so _BCM_ByteStreamEventParser always invokes hlCb
+      if (opcode == 0xfce2u && plen >= 4u) {
+        ev[2] = 8u;
+        ev[7] = params[0];
+        ev[8] = params[1];
+        ev[9] = params[2];
+        ev[10] = params[3];
+        evLen = 11u;
+      } else {
+        ev[2] = 6u;
+        ev[7] = (params && plen >= 1u) ? params[0] : 0x00u;
+        ev[8] = (params && plen >= 2u) ? params[1] : 0x00u;
+        evLen = 9u;
+      }
+      break;
     default:
       ev[6] = 0x01u;  // Unknown HCI Command
       ev[2] = 4u;
       evLen = 7u;
       break;
     }
+    lastVscOp = opcode;
+    lastVscPlen = plen;
+    for (size_t i = 0; i < 6u; ++i) lastVscP[i] = (params && i < plen) ? params[i] : 0u;
+    lastVscStatus = ev[6];
+    lastVscEvLen = uint8_t(evLen);
     if (!enqueueRx(ev, evLen)) return false;
     ++vscCount;
     return true;
@@ -1205,6 +1238,10 @@ struct ErhaiBtHciShim {
         txHave = 0;
         txNeed = 0;
         continue;
+      }
+      if (txBuf[0] == 0x01u && txHave >= 4u) {
+        lastTxOp = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
+        lastTxPlen = txBuf[3];
       }
       txReady = true;
       return 1;

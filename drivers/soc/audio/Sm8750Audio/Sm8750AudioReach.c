@@ -22,6 +22,7 @@
 #define PROP_PORT_INFO 0x08001015u
 #define PARAM_HW_EP_MF 0x08001017u
 #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
+#define PARAM_I2S_INTF 0x08001019u
 #define PARAM_TDM_INTF 0x0800101Bu
 #define PARAM_PCM_OUTPUT 0x08001008u
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
@@ -161,7 +162,7 @@ uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, 
 {
     static const Sg sg = {AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
     static const Container c = {AR_SG_SPEAKER, POS_STREAM};
-    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_MOD_TDM_SINK, AR_IID_SPK_TDM, 1, 0}};
+    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_SPK_SINK_MOD, AR_IID_SPK_TDM, 1, 0}};
     static const Link l[] = {{AR_IID_SPK_LOG, AR_IID_SPK_MFC}, {AR_IID_SPK_MFC, AR_IID_SPK_TDM}};
     return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2, 0);
 }
@@ -255,11 +256,16 @@ uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, u
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
+#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
+    /* Retain the 4-channel stream buffer ABI; let MFC downmix duplicated L/R into 2-channel FL/FR. */
+    mfc_output(&w, AR_IID_SPK_MFC, f, 1);
+#else
     mfc_output(&w, AR_IID_SPK_MFC, f, 0);
     const uint32_t mixing = param_begin(&w, AR_IID_SPK_MFC, 0x0800101fu);
     for (unsigned i = 0; i < sizeof(erhai_speaker_mix) / sizeof(*erhai_speaker_mix); ++i)
         put32(&w, erhai_speaker_mix[i]);
     param_end(&w, mixing);
+#endif
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -270,6 +276,15 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
+#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
+    /* Secondary MI2S SD1 (sd_line_idx=2, ws_src=1 internal), verified from TB322FC ACDB. */
+    const uint32_t at = param_begin(&w, AR_IID_SPK_TDM, PARAM_I2S_INTF);
+    put32(&w, t->lpaif_type); put32(&w, t->intf_idx);
+    put16(&w, 2u); put16(&w, 1u);
+    param_end(&w, at);
+    hw_ep_mf(&w, AR_IID_SPK_TDM, f);
+    frame_size_factor(&w, AR_IID_SPK_TDM);
+#else
     const uint32_t at = param_begin(&w, AR_IID_SPK_TDM, PARAM_TDM_INTF);
     put32(&w, t->lpaif_type); put32(&w, t->intf_idx); put16(&w, t->sync_src); put16(&w, t->data_out_enable);
     put32(&w, t->slot_mask); put16(&w, t->slots); put16(&w, t->slot_width); put16(&w, t->sync_mode); put16(&w, t->invert_sync);
@@ -283,6 +298,7 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
     const uint32_t lane = param_begin(&w, AR_IID_SPK_TDM, 0x0800106au);
     put32(&w, 2);
     param_end_aligned(&w, lane, 4);
+#endif
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }

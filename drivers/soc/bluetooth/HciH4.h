@@ -14,7 +14,7 @@
 namespace sm8750bt {
 
 enum : uint8_t { kH4Command = 0x01, kH4Acl = 0x02, kH4Sco = 0x03, kH4Event = 0x04, kH4Iso = 0x05 };
-enum : uint8_t { kIbsWakeAck = 0xfc, kIbsWakeInd = 0xfd, kIbsSleepInd = 0xfe };
+enum : uint8_t { kH4PeriCommand = 0x31, kH4PeriEvent = 0x34, kIbsWakeAck = 0xfc, kIbsWakeInd = 0xfd, kIbsSleepInd = 0xfe };
 enum : uint8_t { kEvCommandComplete = 0x0e, kEvCommandStatus = 0x0f, kEvHardwareError = 0x10, kEvVendor = 0xff };
 inline bool isIbs(uint8_t b) { return b == kIbsWakeAck || b == kIbsWakeInd || b == kIbsSleepInd; }
 
@@ -116,6 +116,7 @@ class H4Decoder {
     case kH4Sco: return 3;
     case kH4Event: return 2;
     case kH4Iso: return 4;
+    case kH4PeriEvent: return 3;
     default: return 0;
     }
   }
@@ -127,6 +128,7 @@ class H4Decoder {
     case kH4Sco: return buf_[2];
     case kH4Event: return buf_[1];
     case kH4Iso: return le16(buf_ + 2) & 0x3fffu;
+    case kH4PeriEvent: return buf_[2];
     default: return 0;
     }
   }

@@ -1,3 +1,4 @@
+#include <pexpert/pexpert.h>
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // One ADSP client services both directions and dispatches their independent graph and data replies.
 // Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
@@ -11,7 +12,10 @@
 #include "HardwareJobs.h"
 #include "AudioRecovery.h"
 #include "AudioPcm.h"
+#include "ErhaiAudioBoard.h"
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
 #include "CapturePipeline.h"
+#endif
 #include "OutputVolume.h"
 #include "SpeakerRoute.h"
 #include "TouchRotation.h"
@@ -98,7 +102,11 @@ void running(void *,int out,int input) {
     const bool wasOut=requested;
     requested=out;
     if(out && !wasOut) ++playbackEpoch;
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
     erhaicapture::requestLocked(input);
+#else
+    (void)input;
+#endif
     wake(); IOLockUnlock(lock);
 }
 unsigned play(void *,const int16_t *,unsigned count) {
@@ -122,13 +130,21 @@ void control(void *,int level,int muted) {
 }
 unsigned capture(void *,int16_t *stereo,unsigned count) {
     IOLockLock(lock);
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
     unsigned n=inputAvailable ? erhaicapture::popLocked(stereo,count) : 0;
+#else
+    (void)stereo; (void)count; unsigned n=0;
+#endif
     IOLockUnlock(lock);
     return n;
 }
 void inputControl(void *,int level,int muted) {
     IOLockLock(lock);
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
     erhaicapture::controlLocked(level,muted);
+#else
+    (void)level; (void)muted;
+#endif
     IOLockUnlock(lock);
 }
 const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
@@ -380,7 +396,9 @@ void packet(const Message &m) {
             }
         }
     }
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
     erhaicapture::packet(m.bytes,m.size,answer,kind);
+#endif
 }
 void worker(void *,wait_result_t) {
     service->setProperty("PlaybackStartupPhase","waiting for channel registration");
@@ -398,7 +416,22 @@ void worker(void *,wait_result_t) {
     }
     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
     service->setProperty("PlaybackStartupPhase","waiting for channel up");
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+#if defined(ERHAI_AUDIO_AMP_AW88461) && ERHAI_AUDIO_AMP_AW88461
+    uint32_t eldenMicArg = 0;
+    PE_parse_boot_argn("elden-audio-mic", &eldenMicArg, sizeof(eldenMicArg));
+    const bool eldenMicOn = (eldenMicArg == 1u);
+    service->setProperty("EldenAudioMicEnabled", eldenMicOn ? kOSBooleanTrue : kOSBooleanFalse);
+    const bool captureResources = eldenMicOn
+        ? erhaicapture::initialize(service,lock,channel,wake)
+        : (initializeHardwareJobs(lock,wake), false);
+#else
     const bool captureResources=erhaicapture::initialize(service,lock,channel,wake);
+#endif
+#else
+    initializeHardwareJobs(lock,wake);
+    const bool captureResources=false;
+#endif
     bool spfAnnounced=false;
     uint64_t dspCheck=0, droppedSeen=0;
     Sm8750AdspHealth health={};
@@ -423,7 +456,9 @@ void worker(void *,wait_result_t) {
                   seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
             tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
             if(started) abortGraph(ArSeqErrDspDown,true);
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
             erhaicapture::disconnect(true);
+#endif
             service->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
             service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
         }
@@ -432,7 +467,9 @@ void worker(void *,wait_result_t) {
             gpr_spf_init(&probe,GPR_PORT_APM,0);
             probeDeadline=0; spfAnnounced=false;
             leftovers.reset();
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
             erhaicapture::reconnect();
+#endif
             service->setProperty("PlaybackStartupPhase","probing SPF");
         }
         if(has) packet(m);
@@ -468,21 +505,36 @@ void worker(void *,wait_result_t) {
             failedEpoch=epoch;
             notifyStopped();
         }
-        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!erhaicapture::commandPending(),epoch);
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+        const bool capPending=erhaicapture::commandPending();
+#else
+        const bool capPending=false;
+#endif
+        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!capPending,epoch);
         if(output && !started && !ready && failedEpoch!=epoch) {
             failedEpoch=epoch;
             notifyStopped();
         }
-        if(probe.state==SpfReady || erhaicapture::active())
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+        if(captureResources && (probe.state==SpfReady || erhaicapture::active()))
             erhaicapture::advance(now,!started || seq.state!=ArSeqWaiting);
-        publishReady(ready,ready && erhaicapture::usable());
+        const bool capUsable=captureResources && erhaicapture::usable();
+        const bool capActive=erhaicapture::active();
+#else
+        const bool capUsable=false;
+        const bool capActive=false;
+#endif
+        publishReady(ready,ready && capUsable);
         IOLockLock(lock);
         // Run a pending new open after its previous graph has finished unwinding.
-        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
-                       (inputAvailable && !erhaicapture::active() && erhaicapture::needsStartLocked());
+        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch)
+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+                       || (inputAvailable && !capActive && erhaicapture::needsStartLocked())
+#endif
+                       ;
         if(!wakeup && !rx.count && !needStart) {
-            if(started || erhaicapture::active() || (link.up && !dsp.down && probe.state!=SpfReady)) {
-                const unsigned waitMs=(started||erhaicapture::active())?10:100;
+            if(started || capActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
+                const unsigned waitMs=(started||capActive)?10:100;
                 const uint64_t sleepStart=nowMs();
                 uint64_t deadline;
                 clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
@@ -509,6 +561,12 @@ extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
 class ErhaiAudio : public IOService {
     OSDeclareDefaultStructors(ErhaiAudio);
 public:
+#if defined(ERHAI_AUDIO_AMP_AW88461) && ERHAI_AUDIO_AMP_AW88461
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        if (eldenAudioMode() == 0u) return nullptr;
+        return IOService::probe(provider, score);
+    }
+#endif
     IOReturn setProperties(OSObject *properties) override {
         auto *dict=OSDynamicCast(OSDictionary,properties);
         auto *value=dict?dict->getObject(speakerRotationKey):nullptr;
@@ -526,6 +584,11 @@ public:
     }
     bool start(IOService *provider) override {
         if(!IOService::start(provider)||service) return false;
+#if defined(ERHAI_AUDIO_AMP_AW88461) && ERHAI_AUDIO_AMP_AW88461
+        setProperty("EldenAudioAmp", "AW88461");
+        setProperty("EldenAudioMode", uint64_t(eldenAudioMode()), 32);
+        setProperty("EldenAudioAtten", uint64_t(eldenAudioAtten()), 32);
+#endif
         lock=IOLockAlloc(); if(!lock) return false;
         static const Sm8750AdspClient client={linkState,receive};
         service=this;

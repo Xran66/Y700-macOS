@@ -39,6 +39,7 @@ struct PipeDefaults {
   uint32_t creqLut0 = 0x22335777u;    // Linux dpu_hw_catalog.c sc7180_qos_linear low 32 bits
   uint32_t creqLut1 = 0x00112222u;    // Linux dpu_hw_catalog.c sc7180_qos_linear high 32 bits
   uint32_t cdpCntl = 0x00000009u;     // Linux dpu_hw_util.c CDP_PRELOAD_AHEAD_64 | CDP_ENABLE
+  bool singlePair = false;            // true for 2-LM source-split (LM0+LM1 paired via LM1.OP_MODE bit 31 -> DMA4 only)
 };
 
 struct HalfTarget {
@@ -64,19 +65,26 @@ struct Target {
   bool sameGeometry(const Target &o) const { return half[0] == o.half[0] && half[1] == o.half[1]; }
 };
 
-// Verify CTL0 drives 4-LM dual-split (LM0+LM1 on INTF1, LM2+LM3 on INTF2) with idle DMA4/DMA5 and free stage 6.
+// Verify CTL0 drives 4-LM dual-split (LM0+LM1 on INTF1, LM2+LM3 on INTF2; DMA4+DMA5) OR
+// 2-LM single source-split pair (LM0+LM1 with LM1.OP_MODE bit 31 set; DMA4 across full width) with free stage 6.
 inline bool capable(const Survey &s, int ctl, PipeDefaults *defaults)
 {
   if (ctl != 0) return false;
   const CtlRegs &c = s.ctls[0];
-  if ((c.layerActive & 0xfu) != 0xfu) return false;
-  if ((c.fetchActive | c.pipeActive) & (kFetchBit[0] | kFetchBit[1])) return false;
-  for (unsigned m = 0; m < 4; ++m)
+  const uint32_t activeLms = c.layerActive & 0xfu;
+  const bool fourLm = (activeLms == 0xfu);
+  const bool twoLmPair = (activeLms == 0x3u) && ((s.lms[1].opMode & 0x80000000u) != 0u);
+  if (!fourLm && !twoLmPair) return false;
+  const uint32_t needPipes = twoLmPair ? kFetchBit[0] : (kFetchBit[0] | kFetchBit[1]);
+  if ((c.fetchActive | c.pipeActive) & needPipes) return false;
+  const unsigned lmCount = twoLmPair ? 2u : 4u;
+  for (unsigned m = 0; m < lmCount; ++m)
     if (s.lms[m].src[kStage] != kNoSource) return false;
   if (defaults) {
     *defaults = PipeDefaults{};
     defaults->fetchConfig = s.pipes[0].fetchConfig;
     defaults->qosCtrl = s.pipes[0].qos;
+    defaults->singlePair = twoLmPair;
   }
   return true;
 }
@@ -84,7 +92,7 @@ inline bool capable(const Survey &s, int ctl, PipeDefaults *defaults)
 // Clip a cursor glyph to the panel and split across the center seam (x = kHalfWidth) into DMA4 (left) and DMA5 (right).
 inline Target plan(uint32_t iova, uint32_t stride, uint32_t surfaceW, uint32_t surfaceH,
                    int32_t panelX, int32_t panelY, int32_t glyphX, int32_t glyphY, int32_t glyphW, int32_t glyphH,
-                   bool dirtyPixels = true)
+                   bool dirtyPixels = true, bool singlePair = false)
 {
   Target out{};
   if (!iova || !stride || !surfaceW || !surfaceH || glyphW <= 0 || glyphH <= 0 ||
@@ -103,23 +111,29 @@ inline Target plan(uint32_t iova, uint32_t stride, uint32_t surfaceW, uint32_t s
   const uint16_t h = uint16_t(b - t);
   const uint16_t sy = uint16_t(t - panelY);
   const uint16_t oy = uint16_t(t);
-  if (l < kHalfWidth) {
-    const int64_t lr = r < kHalfWidth ? r : kHalfWidth;
-    out.half[0] = HalfTarget{true, iova, stride, uint16_t(l - panelX), sy, uint16_t(l), oy, uint16_t(lr - l), h};
-  }
-  if (r > kHalfWidth) {
-    const int64_t rl = l > kHalfWidth ? l : kHalfWidth;
-    out.half[1] = HalfTarget{true, iova, stride, uint16_t(rl - panelX), sy, uint16_t(rl - kHalfWidth), oy, uint16_t(r - rl), h};
+  if (singlePair) {
+    // 2-LM source-split pair (LM0+LM1, LM1.OP_MODE bit 31): single DMA4 staged on LM0+LM1 in pair-global [0, kPanelWidth).
+    out.half[0] = HalfTarget{true, iova, stride, uint16_t(l - panelX), sy, uint16_t(l), oy, uint16_t(r - l), h};
+  } else {
+    if (l < kHalfWidth) {
+      const int64_t lr = r < kHalfWidth ? r : kHalfWidth;
+      out.half[0] = HalfTarget{true, iova, stride, uint16_t(l - panelX), sy, uint16_t(l), oy, uint16_t(lr - l), h};
+    }
+    if (r > kHalfWidth) {
+      const int64_t rl = l > kHalfWidth ? l : kHalfWidth;
+      out.half[1] = HalfTarget{true, iova, stride, uint16_t(rl - panelX), sy, uint16_t(rl - kHalfWidth), oy, uint16_t(r - rl), h};
+    }
   }
   out.dirtyPixels = dirtyPixels && out.visible();
   return out;
 }
 
 // Compute the exact CTL0_FLUSH bits required to transition from `prev` to `next`.
-inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next)
+inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next, bool singlePair = false)
 {
   uint32_t mask = 0;
-  for (unsigned s = 0; s < 2; ++s) {
+  const unsigned sides = singlePair ? 1u : 2u;
+  for (unsigned s = 0; s < sides; ++s) {
     if (!prevValid) {
       mask |= kStageFlush[s];
       continue;
@@ -137,7 +151,8 @@ inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next
 template <class Hw>
 void program(Hw &hw, uint64_t ctlPa, const Target &prev, bool prevValid, const Target &next, const PipeDefaults &defs)
 {
-  for (unsigned s = 0; s < 2; ++s) {
+  const unsigned sides = defs.singlePair ? 1u : 2u;
+  for (unsigned s = 0; s < sides; ++s) {
     const HalfTarget &p = prev.half[s];
     const HalfTarget &n = next.half[s];
     const bool wasActive = prevValid && p.active;

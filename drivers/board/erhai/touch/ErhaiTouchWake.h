@@ -63,6 +63,7 @@ constexpr bool bootSignatureOk(uint8_t resetState, uint8_t fwVer, uint8_t fwVerB
 struct TouchWakeMachine {
     WakePhase phase = WakePhase::Active;
     bool forceReload = false;
+    bool reloadOnWake = true;
     uint8_t expectedFwVer = 0;
     uint32_t sleeps = 0;
     uint32_t wakes = 0;
@@ -101,10 +102,10 @@ struct TouchWakeMachine {
 
         if (phase == WakePhase::Asleep) {
             phase = WakePhase::Wake;
-            // Match Linux drivers/input/touchscreen/nt36536/nt36536.c nvt_ts_resume: L12B stays up across
-            // display sleep so passive SRAM bytes remain stale at T=0 ms while Sm8750Dpu runs DCS 0x11
-            // Sleep-Out (~135 ms); always wait the 500 ms TDDI settle and reload cascade SRAM on wake.
-            forceReload = true;
+            // Match Linux drivers/input/touchscreen/nt36536/nt36536.c nvt_ts_resume when Sm8750Dpu runs
+            // DCS Sleep-Out (reloadOnWake=true); when panel stays powered (sm8750-dpu-panel=0), verify
+            // NT36536 SRAM via checkFirmwareAlive() first and only reload if the boot signature fails.
+            if (reloadOnWake) forceReload = true;
             ++wakes;
         }
 

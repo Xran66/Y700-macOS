@@ -111,10 +111,14 @@ if [ ! -f "$dir/named" ]; then
                 suffix=$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice |
                     /usr/bin/sed -n 's/.*"IOPlatformUUID" = "\([0-9A-F]\{4\}\).*/\1/p' | /usr/bin/head -n 1)
             fi
-            if [ -n "$suffix" ] && /usr/sbin/scutil --set ComputerName "OnePlus Pad 2 Pro ($suffix)" &&
-                /usr/sbin/scutil --set LocalHostName "OnePlus-Pad-2-Pro-$suffix"; then
+            pname=$(/usr/sbin/ioreg -p IODeviceTree -n product -r -d 1 |
+                /usr/bin/sed -n 's/.*"product-name" = <"\([^"]*\)">.*/\1/p' | /usr/bin/head -n 1)
+            [ -n "$pname" ] || pname="Lenovo Legion Y700 Gen 4"
+            hname=$(printf '%s' "$pname" | /usr/bin/tr ' ' '-')
+            if [ -n "$suffix" ] && /usr/sbin/scutil --set ComputerName "$pname ($suffix)" &&
+                /usr/sbin/scutil --set LocalHostName "$hname-$suffix"; then
                 /usr/bin/touch "$dir/named"
-                say "computer name OnePlus Pad 2 Pro ($suffix), local host name OnePlus-Pad-2-Pro-$suffix"
+                say "computer name $pname ($suffix), local host name $hname-$suffix"
             fi
         fi
     fi

@@ -57,13 +57,24 @@ constexpr uint8_t kSts2Thermal = kSts2Otst1 | kSts2Otst2 | kSts2BobThermOverload
 constexpr uint8_t kSts2Current = kSts2BclIbat | kSts2BobIlimS1 | kSts2BobIlimS2;
 constexpr uint8_t kSts2Voltage = kSts2VphLow;
 
-// --------------------------------------------------------------------------------------------------------- erhai's wiring
+// --------------------------------------------------------------------------------------------------------- board wiring
+#ifdef ERHAI_BOARD_ELDEN
+// Lenovo Legion Y700 Gen 4 (TB322FC / elden): sm8750-lenovo-elden.dts rear_flash led-sources = <1 4> (ch0 + ch3 = 0x09).
+// Conservative 500 mA total hard cap (250 mA/channel <= 500 mA stock torch_0..3 rating).
+constexpr uint8_t kSm8750ChannelMask = 0x09;
+constexpr unsigned kSm8750Channels = 2;
+constexpr unsigned kTorchStepUa = 5000;              // with the IRESOLUTION bit set
+constexpr unsigned kFlashStepUa = 12500;             // with the IRESOLUTION bit clear
+constexpr unsigned kUbuntuTorchMaxMa = 500;
+constexpr unsigned kFactoryTorchMaxMa = 500;
+#else
 constexpr uint8_t kSm8750ChannelMask = 0x0f;          // led-sources <1 4> and <2 3>
 constexpr unsigned kSm8750Channels = 4;
 constexpr unsigned kTorchStepUa = 5000;              // with the IRESOLUTION bit set
 constexpr unsigned kFlashStepUa = 12500;             // with the IRESOLUTION bit clear
 constexpr unsigned kUbuntuTorchMaxMa = 1000;          // led-max-microamp 100000 for the lamp (both channels)
 constexpr unsigned kFactoryTorchMaxMa = 1000;         // Two LED pairs, each rated 500 mA in torch mode.
+#endif
 constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 20: one step on each channel
 
 // The two other channels' bits of a register that holds one bit per channel.
@@ -138,5 +149,10 @@ inline Faults decodeFaults(uint8_t status1, uint8_t status2, uint8_t status3, ui
 }  // namespace sm8750torch
 #endif
 
+#ifdef ERHAI_BOARD_ELDEN
+static_assert(sm8750torch::itargetForMa(200) == 19, "two 100 mA channels");
+static_assert(sm8750torch::clampForMa(500) == 49, "two 250 mA channels");
+#else
 static_assert(sm8750torch::itargetForMa(400) == 19, "four 100 mA channels");
 static_assert(sm8750torch::clampForMa(1000) == 49, "four 250 mA channels");
+#endif

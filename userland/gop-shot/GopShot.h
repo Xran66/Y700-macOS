@@ -9,8 +9,8 @@
 
 #define GOP_SHOT_SYSCTL "machdep.native_gop_display_shot"
 #define GOP_SHOT_VERSION 2u
-#define GOP_SHOT_WIDTH 3392u
-#define GOP_SHOT_HEIGHT 2400u
+#define GOP_SHOT_WIDTH 1904u
+#define GOP_SHOT_HEIGHT 3040u
 #define GOP_SHOT_ROW_BYTES (GOP_SHOT_WIDTH * 4u)
 #define GOP_SHOT_CHUNK_BYTES 65536u
 #define GOP_SHOT_MAX_DIM 16383u           // 4-byte stride fits UINT16_MAX

@@ -32,6 +32,7 @@ bool want, attempted, dspLost, streaming, clocksHeld, cleaningGraph;
 GraphLeftovers graphLeft, clocksLeft;
 int16_t fifo[fifoFrames][channels];
 unsigned wr, rd, frames, level=100, starts, stops, dropped, prmReleased;
+unsigned rawPeakCh0, rawPeakCh1, rawNonZeroFrames, popCalls, popFrames;
 bool mute;
 
 void state(Phase p, const char *label) {
@@ -115,7 +116,7 @@ void cleanup(bool graphFirst) {
 void begin() {
     IOLockLock(lock);
     bool beginNow=needsStartLocked();
-    if(beginNow) { openedEpoch=epoch; attempted=true; frames=wr=rd=0; }
+    if(beginNow) { openedEpoch=epoch; attempted=true; frames=wr=rd=0; rawPeakCh0=rawPeakCh1=rawNonZeroFrames=popCalls=popFrames=0; }
     IOLockUnlock(lock);
     if(!beginNow) return;
     if(!preparePcmWindow()) {
@@ -143,7 +144,19 @@ void copyPeriod(const ArAnswer &answer) {
     const unsigned offset=pcmDirectionBytes+pump.last_slot*periodBytes+answer.offset;
     void *src=pcmAt(offset);
     dmaInvalidate(src,answer.data_bytes);
+    const auto *samples=static_cast<const int16_t *>(src);
+    unsigned p0=0, p1=0, nz=0;
+    for(unsigned i=0;i<n;++i) {
+        const int s0=samples[i*channels], s1=samples[i*channels+1];
+        const unsigned a0=unsigned(s0<0?-s0:s0), a1=unsigned(s1<0?-s1:s1);
+        if(a0>p0) p0=a0;
+        if(a1>p1) p1=a1;
+        if(a0||a1) ++nz;
+    }
     IOLockLock(lock);
+    if(p0>rawPeakCh0) rawPeakCh0=p0;
+    if(p1>rawPeakCh1) rawPeakCh1=p1;
+    rawNonZeroFrames+=nz;
     if(want && epoch==openedEpoch) {
         unsigned discard=n>(fifoFrames-frames)?n-(fifoFrames-frames):0;
         if(discard) { rd=(rd+discard)%fifoFrames; frames-=discard; dropped+=discard; }
@@ -158,6 +171,13 @@ void stats() {
     service->setProperty("CaptureReturnedPeriods",pump.returned,32);
     service->setProperty("CaptureReturnedBytes",pump.returned_bytes,64);
     service->setProperty("CaptureDroppedFIFOFrames",dropped,32);
+    service->setProperty("CaptureRawPeakCh0",rawPeakCh0,32);
+    service->setProperty("CaptureRawPeakCh1",rawPeakCh1,32);
+    service->setProperty("CaptureRawNonZeroFrames",rawNonZeroFrames,32);
+    service->setProperty("CapturePopCalls",popCalls,32);
+    service->setProperty("CapturePopFrames",popFrames,32);
+    service->setProperty("CaptureControlLevel",level,32);
+    service->setProperty("CaptureControlMute",mute?kOSBooleanTrue:kOSBooleanFalse);
 }
 void runGraph(uint64_t now,bool allowCommand) {
     bool wanted=stillWanted();
@@ -214,9 +234,11 @@ void requestLocked(bool input) {
     want=input; ++epoch; frames=wr=rd=0;
 }
 unsigned popLocked(int16_t *dst,unsigned count) {
+    ++popCalls;
     if(!want) return 0;
     unsigned n=count<frames?count:frames;
     if(!n) return 0;
+    popFrames+=n;
     unsigned first=n<fifoFrames-rd?n:fifoFrames-rd;
     if(first) memcpy(dst,fifo[rd],first*sizeof(fifo[0]));
     if(n>first) memcpy(dst+first*channels,fifo,(n-first)*sizeof(fifo[0]));

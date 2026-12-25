@@ -57,6 +57,15 @@ constexpr const char *kDisplayMessagesKey = "sm8750-display-power-messages";
 inline bool displayEvents(bool marked, uint32_t messagesSeen) { return marked || messagesSeen > 0; }
 // Thresholds of the power key (ErhaiButtons measures the press).
 constexpr uint32_t kLongPressMs = 1500;
+constexpr uint32_t kSleepDeferMinMs = 500;
+constexpr uint32_t kSleepDeferMaxMs = 6000;
+inline uint32_t clampSleepDeferMs(uint32_t ms)
+{
+  if (ms == 0) return 0;
+  if (ms < kSleepDeferMinMs) return kSleepDeferMinMs;
+  if (ms > kSleepDeferMaxMs) return kSleepDeferMaxMs;
+  return ms;
+}
 
 // Power Saver's GPU ceiling: the same tablet's Ubuntu power-saver profile caps the GPU devfreq at 342 MHz (erhai-power-saver
 // tuned.conf). Sm8750Gpu applies the lowest of its ceiling slots.
@@ -87,6 +96,7 @@ struct Inputs {
   uint32_t wakeMask = 0;         // its "wake mask"
   Thermal thermal = Thermal::unknown;   // Sm8750Thermal's sm8750_thermal_state (with thermalOwnsGpu, only while the slot is shared)
   uint32_t gpuClients = 0;       // Sm8750Gpu's sm8750-gpu-ceiling-clients (0: no Sm8750Gpu seen yet, or one without the slots)
+  uint32_t sleepDeferMs = 0;     // machdep.sm8750_policy_sleep_defer (0: immediate kIOPMSleepNow; else pre-lock watchdog ms)
 };
 
 // What one set of inputs means (no history but whether the cover was ever seen open).
@@ -137,7 +147,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
   return v;
 }
 
-enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling };
+enum class Kind : uint8_t { root, userActive, displaySleep, deferSleep, thermalProfile, gpuCeiling };
 struct Action {
   Kind kind;
   uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
@@ -167,6 +177,7 @@ class Engine {
   // Sm8750Gpu keeps a slot for us (seen in an input or in the slot a write went to); once seen, for the rest of the boot.
   bool gpuOwnSlot() const { return ownSlot_; }
   bool profileUnsupported() const { return profileUnsupported_; }
+  uint32_t deferPendingSeq() const { return deferPendingSeq_; }
 
   // After any input change (and on the tick): brings what IOPMrootDomain, Sm8750Thermal and Sm8750Gpu were told in line with the
   // inputs. Each action is sent (or, at level 1, logged) in order; then gpuDone / profileDone for the calls to other drivers.
@@ -177,7 +188,17 @@ class Engine {
     if (in.screen != screen_) {
       if (in.screen == Screen::off) screenOffMs_ = nowMs;
       else keyboardWoke_ = false;
+      if (in.screen == Screen::off) {
+        __atomic_store_n(&displaySleepReqMs_, 0ULL, __ATOMIC_RELEASE);
+        deferPendingSeq_ = 0;
+        deferDeadlineMs_ = 0;
+      }
       screen_ = in.screen;
+    }
+    if (deferPendingSeq_ != 0 && in.screen != Screen::off && nowMs >= deferDeadlineMs_) {
+      deferPendingSeq_ = 0;
+      deferDeadlineMs_ = 0;
+      out.add(Kind::root, kSleepNow, "power key (defer watchdog timeout)");
     }
     const View v = view(c_, in, seenOpen_);
     if (sm8750policy::gpuOwnSlot(in.gpuClients)) ownSlotSeen();
@@ -255,18 +276,61 @@ class Engine {
 
   // The power key's short press (ErhaiButtons's "sm8750-policy-power-key"): sleep now with the display on (or not known), a display
   // wake with it off; without system sleep, or at level 1, or for a long press, macOS's own power key (ErhaiButtons's HID usage).
-  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
+  static constexpr uint32_t kSleepTransitionMs = 2500;
+
+  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why, uint64_t nowMs = 0)
   {
     if (!c_.act) return *why = "sm8750-policy=1: decisions only", Key::passThrough;
     if (!c_.powerKey) return *why = "sm8750-policy-powerkey=0", Key::passThrough;
     if (heldMs >= kLongPressMs) return *why = "a long press is macOS's", Key::passThrough;
-    if (!in.sleepOn) return *why = "no system sleep: macOS's own power key", Key::passThrough;
     if (in.screen == Screen::off) {
+      __atomic_store_n(&displaySleepReqMs_, 0ULL, __ATOMIC_RELEASE);
+      deferPendingSeq_ = 0;
+      deferDeadlineMs_ = 0;
       out.add(Kind::userActive, 0, "power key");
       return *why = "the display is off: wake it", Key::wakeDisplay;
     }
+    const uint64_t reqMs = __atomic_load_n(&displaySleepReqMs_, __ATOMIC_ACQUIRE);
+    if (!in.sleepOn && reqMs != 0ULL && nowMs >= reqMs && (nowMs - reqMs) < kSleepTransitionMs) {
+      __atomic_store_n(&displaySleepReqMs_, 0ULL, __ATOMIC_RELEASE);
+      out.add(Kind::userActive, 0, "power key (cancel pending sleep)");
+      return *why = "display sleep transition in flight: wake it instead of double-sleeping", Key::wakeDisplay;
+    }
+    if (!in.sleepOn) {
+      __atomic_store_n(&displaySleepReqMs_, nowMs ? nowMs : 1ULL, __ATOMIC_RELEASE);
+      out.add(Kind::displaySleep, 0, "power key");
+      return *why = in.screen == Screen::on ? "the display is on: sleep display now" : "display state unknown: sleep display now", Key::sleep;
+    }
+    if (deferPendingSeq_ != 0) {
+      deferPendingSeq_ = 0;
+      deferDeadlineMs_ = 0;
+      out.add(Kind::userActive, 0, "power key (cancel deferred sleep)");
+      return *why = "deferred power-key sleep in flight: cancel and keep awake", Key::wakeDisplay;
+    }
+    const uint32_t deferMs = clampSleepDeferMs(in.sleepDeferMs);
+    if (deferMs > 0) {
+      const uint32_t seq = (++deferSeq_ != 0) ? deferSeq_ : ++deferSeq_;
+      deferPendingSeq_ = seq;
+      deferDeadlineMs_ = nowMs + deferMs;
+      out.add(Kind::deferSleep, seq, "power key (pre-lock defer)");
+      return *why = in.screen == Screen::on ? "the display is on: defer sleep for pre-lock" : "display state unknown: defer sleep for pre-lock", Key::sleep;
+    }
     out.add(Kind::root, kSleepNow, "power key");
     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
+  }
+
+  // Root userspace ack once pre-lock transition to UID 0 completes (or immediately when lock-on-sleep is off / already locked).
+  bool ackDeferredSleep(uint32_t seq, Actions &out, const char **why)
+  {
+    if (seq == 0 || deferPendingSeq_ == 0 || seq != deferPendingSeq_) {
+      *why = "stale or no deferred sleep pending";
+      return false;
+    }
+    deferPendingSeq_ = 0;
+    deferDeadlineMs_ = 0;
+    out.add(Kind::root, kSleepNow, "power key (lock-ready ack)");
+    *why = "pre-lock ready: sleep now";
+    return true;
   }
 
   // gpio95 went high (ErhaiKeyboard's erhai-keyboard-status 0 -> 1). One display wake per display-off period.
@@ -299,7 +363,19 @@ class Engine {
     if (c_.thermalOwnsGpu && !ownSlot_ && (gpuWritten_ || gpuHeld_)) return Tick::gpuShared;
     return Tick::none;
   }
-  uint32_t tickMs(const Inputs &in) const { return tickWhy(in) == Tick::none ? 0 : kTickMs; }
+  uint32_t tickMs(const Inputs &in, uint64_t nowMs = 0) const
+  {
+    const uint32_t base = tickWhy(in) == Tick::none ? 0 : kTickMs;
+    if (deferPendingSeq_ != 0) {
+      uint32_t rem = 50u;
+      if (deferDeadlineMs_ > nowMs) {
+        const uint64_t diff = deferDeadlineMs_ - nowMs;
+        rem = diff > kSleepDeferMaxMs ? kSleepDeferMaxMs : (diff < 50u ? 50u : uint32_t(diff));
+      }
+      return (base == 0 || rem < base) ? rem : base;
+    }
+    return base;
+  }
 
  private:
   void ownSlotSeen()
@@ -341,6 +417,10 @@ class Engine {
   bool ownSlot_ = false;                        // Sm8750Gpu's slot 1 is ours (kGpuClientPolicy)
   Screen screen_ = Screen::unknown;
   uint64_t screenOffMs_ = 0;
+  mutable uint64_t displaySleepReqMs_ = 0;
+  uint32_t deferSeq_ = 0;
+  uint32_t deferPendingSeq_ = 0;
+  uint64_t deferDeadlineMs_ = 0;
   bool keyboardWoke_ = false;
 };
 

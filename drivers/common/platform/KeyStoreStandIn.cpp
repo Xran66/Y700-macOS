@@ -2607,8 +2607,25 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                       found ? "the password does not match" : "no usable password record");
                 return kIOReturnNotPermitted;
             }
+            return fDevice->unlock(true);
         }
-        return fDevice->unlock(matched);
+        // An account configured with an empty password: withPassword=false only succeeds while the
+        // device is already unlocked, so a locked device never learns that the user's ShadowHash
+        // matches the empty password. Check "" against the hash, as a non-empty password is checked,
+        // and then unlock the way a successful password unlock does (fBeenUnlocked, first-unlock).
+        const IOReturn openRc = fDevice->unlock(false);
+        if (openRc == kIOReturnSuccess)
+            return openRc;
+        ShadowHash hash;
+        const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
+        const bool emptyMatches = found && passwordMatches(reinterpret_cast<const uint8_t *>(""), 0, hash);
+        wipe(&hash, sizeof(hash));
+        if (emptyMatches) {
+            IOLog("AppleKeyStore: device keybag unlock for uid %u with an empty password\n", uid);
+            return fDevice->unlock(true);
+        }
+        IOLog("AppleKeyStore: device keybag unlock for uid %u refused: no empty-password record\n", uid);
+        return openRc;
     }
 
     // aks_change_secret: bag, generation, flags byte, old and new password, KEK, further secret, [option flags];

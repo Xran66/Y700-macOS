@@ -29,7 +29,10 @@ def generate(board):
     max_render_h = (max(h for _, h in backing) + 127) & ~127
 
     # Four trailing guard pages plus one page of base-offset slack, rounded to a power-of-two >= 32 MiB.
+    # Portrait panels rotated 90 deg have identical pixel count (w*h == h*w), so compute slot bytes before widening.
     needed_bytes = max_render_w * max_render_h * 4 + 5 * 4096
+    if ph > pw:
+        max_render_w = max_render_h = max(max_render_w, max_render_h)
     slot_bytes = 32 << 20
     while slot_bytes < needed_bytes:
         slot_bytes <<= 1

@@ -11,3 +11,11 @@ image = "odm.img"
 member = "/firmware/aw882xx_acf.bin"
 size = 4976
 sha256 = "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7"
+
+[[file]]
+board = "elden"
+name = "aw882xx_acf.bin"
+image = "vendor_a.img"
+member = "/firmware/aw882xx_acf.bin"
+size = 1792
+sha256 = "9f2a14b4148c7dc4bc54f3a38d859a4939101e0e32387a626d62237b88074bb4"

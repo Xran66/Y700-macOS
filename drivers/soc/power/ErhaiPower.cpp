@@ -14,6 +14,8 @@
 #include "PumpLink.h"
 #include "PenLink.h"
 #include "UsbcWake.h"
+#include "EldenChargeLimit.h"
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -41,6 +43,11 @@ struct Runtime {
 };
 static Runtime runtime;
 static bool portEvents;
+static bool ucsiObserve;
+static uint8_t ucsiConnector = ERHAI_UCSI_CONNECTOR;
+static bool eldenChargeCtrl;
+static uint32_t eldenChargeMode;
+static IONotifier *powerNotifier;
 // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
 // keeps the SMC pair in one snapshot.
 static uint64_t chargeState;
@@ -248,6 +255,7 @@ struct Session {
     Sm8750ChargeContract contract;
     UsbcPanState port;
     ChargeModel model;
+    EldenChargeLimit eldenCharge;
 };
 static Session session;
 static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
@@ -263,19 +271,28 @@ static void connector(uint64_t now);
 static Facts facts(uint64_t now);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     ChargeModel model = session.model;
+    EldenChargeLimit eldenCharge = session.eldenCharge;
     // A new charger service generation cleared the firmware's own state; a
     // rebuilt channel only lost the replies in flight.
-    if (pd != session.pd) model.firmwareReset();
-    else model.transportReset();
+    if (pd != session.pd) { model.firmwareReset(); eldenCharge.onTransportReset(true); }
+    else { model.transportReset(); eldenCharge.onTransportReset(false); }
+    const auto curMode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
+    const auto nextMode = EldenChargeLimit::modeAfterTransportReset(curMode);
+    if (nextMode != curMode) __atomic_store_n(&eldenChargeMode, uint32_t(nextMode), __ATOMIC_RELAXED);
     bzero(&session, sizeof(session));
     session.model = model;
+    session.eldenCharge = eldenCharge;
     relinkAt = 0;
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     erhai_battery_init(&session.battery);
     sm8750_contract_init(&session.contract);
+#ifdef ELDEN_POWER_READONLY
+    sm8750_contract_allow_firmware_pdos(&session.contract, 0);
+#else
     sm8750_contract_allow_firmware_pdos(&session.contract, 1);
+#endif
     sm8750_contract_link(&session.contract, ready);
-    session.contract.connector = ERHAI_UCSI_CONNECTOR;
+    session.contract.connector = ucsiConnector;
     session.port.enable = ready && portEvents;
     ++observationGeneration;
     session.subscribe = ready; session.firstQuery = true;
@@ -321,6 +338,10 @@ static const struct { const char *name; int id; bool signedValue; } measurements
     {"FirmwareChargeLimitUA", PbmChargeLimit, false},
     {"PPSStatusRaw", PbmUsbPpsStatus, false},
     {"PPSGrantMA", PbmUsbPpsMax, false},
+    {"ShortPortOnline", PbmWlsOnline, false},
+    {"ShortPortVoltageUV", PbmWlsVoltage, false},
+    {"ShortPortCurrentUA", PbmWlsCurrent, true},
+    {"ShortPortCurrentMaxUA", PbmWlsCurrentMax, false},
 };
 static void clearMeasurements() {
     for (const auto &f : measurements) runtime.service->removeProperty(f.name);
@@ -344,6 +365,7 @@ static void connector(uint64_t now) {
     flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
     number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
     number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
+    number("UCSIVersion", c.version); number("UCSIConnectors", c.cap_connectors); number("UCSIConnector", c.connector);
     number("UCSIStatusUptimeMS", c.updated_ms, 64);
     if (status) {
         flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
@@ -383,7 +405,11 @@ static void sample(uint64_t now) {
     view.modelKnown = usbDecided;
     view.online = m.online;
     view.holding = m.holdSince;
+#ifdef ELDEN_POWER_READONLY
+    view.limitHeld = eldenChargeCtrl ? session.eldenCharge.isHeld() : false;
+#else
     view.limitHeld = m.held;
+#endif
     static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                   uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
                   uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
@@ -603,7 +629,7 @@ static void keepAwake(bool want) {
 
 /* One decision per finished battery manager cycle, never with a write in
  * flight, and only on a cycle that started after the last write ended. */
-static void charge(uint64_t now) {
+[[maybe_unused]] static void charge(uint64_t now) {
     Session &s = session;
     PbmState &b = s.battery;
     ChargeModel &m = s.model;
@@ -632,6 +658,104 @@ static void charge(uint64_t now) {
     if (wasOnline && !m.online) publishLastCharge(m.lastCharge);
     telemetry(clock);
 }
+
+#ifdef ELDEN_POWER_READONLY
+static void publishEldenChargeTelemetry() {
+    const EldenChargeLimit &ec = session.eldenCharge;
+    const auto mode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
+    flag("EldenChargeCtrlEnabled", eldenChargeCtrl);
+    runtime.service->setProperty("EldenChargeMode", eldenChargeModeName(mode));
+    number("EldenChargeModeCode", uint32_t(mode));
+    number("EldenChargeLimitPercent", ec.effectiveLimitPct);
+    flag("EldenChargeHeld", ec.isHeld());
+    number("EldenChargeTargetFccUA", ec.targetFccUA);
+    number("EldenChargeAppliedFccUA", ec.appliedFccUA);
+    flag("EldenChargeDirty", ec.dirty);
+    number("EldenChargeWritesSent", ec.writesSent);
+    number("EldenChargeWritesOk", ec.writesOk);
+    number("EldenChargeWritesFailed", ec.writesFailed);
+    number("EldenChargeLastResult", uint64_t(int64_t(ec.lastResult)), 64);
+}
+
+static void eldenChargeStep(uint64_t now) {
+    Session &s = session;
+    PbmState &b = s.battery;
+    EldenChargeLimit &ec = s.eldenCharge;
+    if (b.last_set_done != s.setDone) {
+        s.setDone = b.last_set_done;
+        const PbmSet &w = b.last_set;
+        if (w.tag == kEldenChargeWriteTag &&
+            w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit) {
+            ec.onAck(b.last_set_result, now);
+            IOLog("EldenChargeLimit: ack fcc=%u uA result=%d dirty=%d held=%d\n",
+                  w.value, b.last_set_result, ec.dirty ? 1 : 0, ec.isHeld() ? 1 : 0);
+            IOLockLock(runtime.lock);
+            IOLockWakeup(runtime.lock, &pdStop, false);
+            IOLockUnlock(runtime.lock);
+        }
+    }
+    if (!eldenChargeCtrl) {
+        publishEldenChargeTelemetry();
+        return;
+    }
+    if (b.queued || b.set_in_flight || s.readingPdos) {
+        publishEldenChargeTelemetry();
+        return;
+    }
+    const int32_t *v = b.value;
+    const bool hasSoc = pagani_bm_has(&b, PbmCapacity) && v[PbmCapacity] >= 0 && v[PbmCapacity] <= 10000;
+    const bool hasVolt = pagani_bm_has(&b, PbmVoltage) && v[PbmVoltage] > 0;
+    const bool usbOn = pagani_bm_has(&b, PbmUsbOnline) && v[PbmUsbOnline] != 0;
+    const bool wlsOn = pagani_bm_has(&b, PbmWlsOnline) && v[PbmWlsOnline] != 0;
+
+    EldenChargeInput in;
+    in.enabled = eldenChargeCtrl;
+    in.ready = s.ready;
+    in.stopping = __atomic_load_n(&pdStop, __ATOMIC_ACQUIRE);
+    in.telemetryValid = hasSoc && hasVolt;
+    in.online = usbOn || wlsOn;
+    in.socCenti = hasSoc ? uint32_t(v[PbmCapacity]) : 0u;
+    in.tempCentiC = pagani_bm_has(&b, PbmTemperature) ? v[PbmTemperature] : 2500;
+    in.mode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
+    in.smcLimit = chargeLimitNow();
+
+    const EldenChargeWrite w = ec.decide(in, now);
+    if (w.valid && w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit &&
+        (w.value == kEldenFccHoldUA || w.value == kEldenFccStockUA)) {
+        if (pagani_bm_set(&b, w.opcode, w.property, w.value, kEldenChargeWriteTag)) {
+            ec.onSendFailed(now);
+        } else {
+            IOLog("EldenChargeLimit: set fcc=%u uA mode=%s soc=%u online=%d stop=%d\n",
+                  w.value, eldenChargeModeName(in.mode), in.socCenti, in.online ? 1 : 0, in.stopping ? 1 : 0);
+        }
+    }
+    publishEldenChargeTelemetry();
+}
+
+static void eldenForceRestoreSync(const char *reason) {
+    __atomic_store_n(&pdStop, true, __ATOMIC_RELEASE);
+    if (!eldenChargeCtrl) return;
+    IOLog("EldenChargeLimit: forcing FCC restore to %u uA (%s)\n", kEldenFccStockUA, reason);
+    wakeWorker();
+    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    const uint64_t limitMs = uptimeMs() + 1500;
+    IOLockLock(lock);
+    while (session.ready && session.eldenCharge.needsRestore() && uptimeMs() < limitMs) {
+        AbsoluteTime dl;
+        clock_interval_to_deadline(100, kMillisecondScale, &dl);
+        IOLockSleepDeadline(lock, &pdStop, dl, THREAD_UNINT);
+    }
+    IOLockUnlock(lock);
+}
+
+static IOReturn powerNotificationHandler(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+    if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
+        eldenForceRestoreSync(messageType == kIOMessageSystemWillPowerOff ? "poweroff" : "restart");
+    }
+    return kIOReturnSuccess;
+}
+#endif
 
 static void pump(uint64_t now) {
     Session &s = session;
@@ -686,7 +810,7 @@ static void pump(uint64_t now) {
         }
         if (now >= relinkAt) {
             sm8750_contract_link(&c, true);
-            c.connector = ERHAI_UCSI_CONNECTOR;
+            c.connector = ucsiConnector;
             ++relinks; relinkAt = 0;
         }
     } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
@@ -697,6 +821,17 @@ static void pump(uint64_t now) {
     // Decide first, so what is published is what was decided on this cycle.
     const bool completed = b.cycles_done != s.completed;
     s.completed = b.cycles_done;
+#ifdef ELDEN_POWER_READONLY
+    /* Strict elden power path: never emit OPlus ChargeModel SETs or ERHAI_READ_PDOS (0x10004).
+     * Standard BATTMGR 0x31 prop=10 FCC limit is strictly opt-in via elden-charge-ctrl=1. */
+    const bool verify = false;
+    eldenChargeStep(now);
+    if (completed) sample(now);
+    if (ucsiObserve && !s.readingPdos) {
+        unsigned n = sm8750_contract_next(&c, now, bytes);
+        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
+    }
+#else
     charge(now);
     if (completed) sample(now);
     /* If UCSI lacks GET_PDOS, read the board's source objects between two
@@ -715,6 +850,7 @@ static void pump(uint64_t now) {
         unsigned n = sm8750_contract_next(&c, now, bytes);
         if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
     }
+#endif
     if (!s.readingPdos && (!verify || s.attemptedPdos)) {
         unsigned n = pagani_bm_next(&b, bytes);
         if (n) {
@@ -733,7 +869,7 @@ static void pump(uint64_t now) {
  * percent, the temperature rounded to 0.1 C; no voltage, an impossible
  * capacity or the firmware's invalid current is no reading). A changed want
  * wakes the pump thread, outside the lock. */
-static void feedPump(uint64_t now) {
+[[maybe_unused]] static void feedPump(uint64_t now) {
     const PbmState &b = session.battery;
     const int32_t *v = b.value;
     auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
@@ -776,7 +912,7 @@ static void publishPresence() {
     port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
 }
 
-static void pumpPen(bool ready, uint64_t now) {
+[[maybe_unused]] static void pumpPen(bool ready, uint64_t now) {
     IOLockLock(runtime.lock);
     const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
     IOLockUnlock(runtime.lock);
@@ -832,12 +968,14 @@ static void worker(void *, wait_result_t) {
         }
         uint64_t now = uptimeMs();
         if (ready) pump(now);
+#ifndef ELDEN_POWER_READONLY
         pumpPen(ready, now);
         feedPump(now);
+#endif
         publishPresence();
         IOLockLock(runtime.lock);
         bool notifyUsbc = false;
-        if (portEvents && runtime.epoch == session.epoch) {
+        if ((portEvents || ucsiObserve) && runtime.epoch == session.epoch) {
             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
             observationPD = session.pd;
@@ -896,7 +1034,7 @@ static void worker(void *, wait_result_t) {
                 if (c.reset_ms) c.reset_ms += slept;
                 if (ready && c.quarantined) {
                     sm8750_contract_link(&c, true);
-                    c.connector = ERHAI_UCSI_CONNECTOR;
+                    c.connector = ucsiConnector;
                 }
                 session.refresh = 0;
                 session.slowRefresh = 0;
@@ -915,6 +1053,18 @@ static bool start(IOService *service) {
     uint32_t events = 1;
     PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
     portEvents = events != 0;
+    uint32_t ucsiObs = 0;
+    PE_parse_boot_argn("erhai-ucsi-observe", &ucsiObs, sizeof(ucsiObs));
+    ucsiObserve = ucsiObs != 0;
+    uint32_t ucsiConn = ERHAI_UCSI_CONNECTOR;
+    PE_parse_boot_argn("erhai-ucsi-connector", &ucsiConn, sizeof(ucsiConn));
+    if (ucsiConn >= 1 && ucsiConn <= 127) ucsiConnector = (uint8_t)ucsiConn;
+    uint32_t chargeCtrlArg = 0;
+    PE_parse_boot_argn("elden-charge-ctrl", &chargeCtrlArg, sizeof(chargeCtrlArg));
+    eldenChargeCtrl = (chargeCtrlArg == 1);
+    uint32_t bootModeArg = 0;
+    PE_parse_boot_argn("elden-charge-mode", &bootModeArg, sizeof(bootModeArg));
+    eldenChargeMode = validEldenChargeMode(bootModeArg) ? bootModeArg : 0u;
     unsigned bootLimit = 0;
     PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
     chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
@@ -944,6 +1094,15 @@ static bool start(IOService *service) {
     service->registerService();
     if (!erhai_smc_start(service))
         IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
+#ifdef ELDEN_POWER_READONLY
+    if (eldenChargeCtrl) {
+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+            powerNotifier = root->registerInterest(gIOGeneralInterest, powerNotificationHandler, service, nullptr);
+        }
+        IOLog("EldenChargeLimit: enabled (mode=%s, stock_fcc=%u uA, hold_fcc=%u uA)\n",
+              eldenChargeModeName(EldenChargeMode(eldenChargeMode)), kEldenFccStockUA, kEldenFccHoldUA);
+    }
+#endif
     return true;
 }
 }
@@ -960,11 +1119,53 @@ class ErhaiPower : public IOService {
     OSDeclareDefaultStructors(ErhaiPower)
 public:
     void stop(IOService *provider) override {
+#ifdef ELDEN_POWER_READONLY
+        erhaipower::eldenForceRestoreSync("stop");
+        if (erhaipower::powerNotifier) {
+            erhaipower::powerNotifier->remove();
+            erhaipower::powerNotifier = nullptr;
+        }
+#else
         // The worker returns to 5 V and drops its sleep assertion on its next decision.
         __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
+#endif
         IOService::stop(provider);
     }
     IOReturn setProperties(OSObject *properties) override {
+#ifdef ELDEN_POWER_READONLY
+        OSDictionary *ed = OSDynamicCast(OSDictionary, properties);
+        if (!ed) return kIOReturnBadArgument;
+        OSObject *modeObj = ed->getObject("elden-charge-mode");
+        OSObject *limObj = ed->getObject("erhai-charge-limit");
+        OSObject *suspObj = ed->getObject("erhai-input-suspend");
+        OSNumber *modeNum = OSDynamicCast(OSNumber, modeObj);
+        OSNumber *limNum = OSDynamicCast(OSNumber, limObj);
+        erhaipower::EldenChargeControlRequest req;
+        req.hasMode = modeObj != nullptr; req.modeNumber = modeNum != nullptr;
+        req.modeValue = modeNum ? modeNum->unsigned64BitValue() : 0;
+        req.hasLimit = limObj != nullptr; req.limitNumber = limNum != nullptr;
+        req.limitValue = limNum ? limNum->unsigned64BitValue() : 0;
+        req.hasSuspend = suspObj != nullptr;
+        const bool priv = callerPrivilege(current_task()) != CallerPrivilege::None;
+        switch (erhaipower::judgeEldenControls(req, erhaipower::eldenChargeCtrl, priv)) {
+        case erhaipower::EldenControlAnswer::Unsupported: return kIOReturnUnsupported;
+        case erhaipower::EldenControlAnswer::NotPrivileged: return kIOReturnNotPrivileged;
+        case erhaipower::EldenControlAnswer::BadArgument: return kIOReturnBadArgument;
+        case erhaipower::EldenControlAnswer::Apply: break;
+        }
+        if (req.hasMode) {
+            const auto nextMode = erhaipower::EldenChargeMode(req.modeValue);
+            __atomic_store_n(&erhaipower::eldenChargeMode, uint32_t(nextMode), __ATOMIC_RELAXED);
+            if (!req.hasLimit) {
+                if (nextMode == erhaipower::EldenChargeMode::Limit80) erhaipower::storeChargeLimit(80u);
+                else if (nextMode == erhaipower::EldenChargeMode::Window4060) erhaipower::storeChargeLimit(60u);
+                else if (nextMode == erhaipower::EldenChargeMode::Stock) erhaipower::storeChargeLimit(0u);
+            }
+        }
+        if (req.hasLimit) erhaipower::storeChargeLimit(unsigned(req.limitValue));
+        erhaipower::wakeWorker();
+        return kIOReturnSuccess;
+#endif
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         if (!dict) return kIOReturnBadArgument;
         OSObject *limitObj = dict->getObject("erhai-charge-limit");

@@ -1,0 +1,7 @@
+<?xml version="1.0" ?>
+<!-- Fast iterative flash: updates ONLY macos_esp (1 GiB) + macos_nvram (8 MiB).
+     Never touches protected LUN0 sda1..sda15, macOS system partition sda19 (~140 GiB template), or boot_a. -->
+<data>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="stage2b/esp.fat" label="macos_esp" num_partition_sectors="262144" physical_partition_number="0" start_sector="86835200"/>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="stage2b/macos_nvram.img" label="macos_nvram" num_partition_sectors="2048" physical_partition_number="0" start_sector="87097344"/>
+</data>

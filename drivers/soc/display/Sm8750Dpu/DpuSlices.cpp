@@ -62,6 +62,10 @@
 using namespace sm8750dpu;
 using namespace sm8750dpu::slices;
 
+namespace sm8750dpu {
+volatile uint32_t gDpuActiveHz = kModes[0].hz;
+}
+
 extern "C" {
 // The kernel's RPMh transport (apps DRV-2: an ACTIVE write waits for its completion; a SLEEP write only updates the cache the
 // suspend flushes) and Sm8750Gpu's shared multimedia vote words (Sm8750MmVotes.h).
@@ -1309,6 +1313,95 @@ bool startDisplayFollow()
   return gDisplayFollowOk;
 }
 
+
+unsigned gDpuModeIndex = 0;
+
+bool coldSwitchMode(unsigned modeIdx, bool verifyRate = false)
+{
+  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
+  if (modeIdx >= kModeCount || !gSleepIntf || !gColdConfigured) return false;
+  const char *why = "closed";
+  const bool open = sleepClockOpen(&why);
+  if (!open) {
+    note("mode: refused (%u Hz): clocks not open (%s)", kModes[modeIdx].hz, why);
+    return false;
+  }
+  auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
+  const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
+  const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
+  sleep_scanout::State st{};
+  flipPanelBegin();
+  const auto stopped = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, true, "open", st);
+  if (!stopped.ok) {
+    flipPanelEnd(false);
+    note("mode: stop engines failed (%s)", stopped.why);
+    return false;
+  }
+  cold::ModeBackup backup{};
+  const char *applyWhy = "";
+  const bool applied = cold::applyModeTiming(gColdIo, kModes[modeIdx], &backup, &applyWhy);
+  auto started = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, st);
+  bool ok = applied && started.ok;
+  if (!ok && backup.valid) {
+    sleep_scanout::State rbSt{};
+    sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, true, "open", rbSt);
+    cold::restoreModeTiming(gColdIo, backup);
+    sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, rbSt);
+    note("mode: switch to %u Hz FAILED (applied=%u why=%s start=%s), rolled back cleanly",
+         kModes[modeIdx].hz, unsigned(applied), applyWhy, started.why);
+  }
+  flipPanelEnd(false);
+  if (!ok) return false;
+  __atomic_store_n(&gDpuModeIndex, modeIdx, __ATOMIC_RELAXED);
+  __atomic_store_n(&gDpuActiveHz, kModes[modeIdx].hz, __ATOMIC_RELEASE);
+  if (verifyRate) {
+    const auto meas = sleep_scanout::measureRateGate(
+        rd, [](uint32_t ms) { IOSleep(ms); }, []() -> uint64_t { return ::nowUs(); },
+        [](const char **w) { return sleepClockOpen(w); }, 200u);
+    if (gSleepSvc) {
+      gSleepSvc->setProperty("sm8750-dpu-mode", uint64_t(modeIdx), 32);
+      gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
+      if (meas.intf[0].hz) gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(meas.intf[0].hz) * 1000u, 64);
+    }
+    note("mode: switched to mode %u (%u Hz, progFetch %#x): measured intf1=%u Hz (df=%u) intf2=%u Hz (df=%u) over %llu ms",
+         modeIdx, kModes[modeIdx].hz, backup.newProgFetch, meas.intf[0].hz, meas.intf[0].df, meas.intf[1].hz, meas.intf[1].df,
+         (unsigned long long)(meas.elapsedUs / 1000));
+  } else {
+    if (gSleepSvc) {
+      gSleepSvc->setProperty("sm8750-dpu-mode", uint64_t(modeIdx), 32);
+      gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
+      gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(kModes[modeIdx].hz) * 1000u, 64);
+    }
+    note("mode: fast-switched to mode %u (%u Hz, progFetch %#x)", modeIdx, kModes[modeIdx].hz, backup.newProgFetch);
+  }
+  return true;
+}
+
+int dpuModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
+  int value = int(__atomic_load_n(&gDpuModeIndex, __ATOMIC_RELAXED));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || unsigned(value) >= kModeCount) return EINVAL;
+  if (unsigned(value) == __atomic_load_n(&gDpuModeIndex, __ATOMIC_RELAXED)) return 0;
+  return coldSwitchMode(unsigned(value)) ? 0 : EIO;
+}
+
+void registerDpuModeSysctl()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "sm8750_dpu_mode";
+  oid.oid_handler = dpuModeSysctl;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "Sm8750Dpu active same-pclk panel mode index (0=120Hz, 1=165Hz, ...)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
+
 void sleepScanoutInit(IOService *dpu)
 {
   if (!dpu || gSleepSvc || gA.level < 2) return;
@@ -1320,6 +1413,12 @@ void sleepScanoutInit(IOService *dpu)
   gSleepDispcc = sleepMap(sleep_scanout::kDispccPage, sleep_scanout::kDispccPageSize, true);
   gSleepIntf = sleepMap(sleep_scanout::kIntfPage, sleep_scanout::kIntfPageSize, false);
   if (gSleepOn) coldInit();
+  if (gColdConfigured) {
+    registerDpuModeSysctl();
+    uint32_t reqMode = 0;
+    PE_parse_boot_argn("sm8750-dpu-mode", &reqMode, sizeof reqMode);
+    if (reqMode > 0) coldSwitchMode(reqMode, true);
+  }
   dpu->setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
   dpu->setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
   gSleepProbeLock = IOLockAlloc();

@@ -99,6 +99,7 @@ using sm8750smmu::planSmmuStream;
 #include "WifiBringup.h"
 #include "WifiChannels.h"
 #include "WifiDp.h"
+#include "WifiPollAdapt.h"
 #include "WifiFirmware.h"
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSDictionary.h>
@@ -152,7 +153,7 @@ struct Args {
   uint32_t l8, l8status, l8blocks, l8tracems;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
-  uint32_t rxba, reoPool, kickoutEnds;
+  uint32_t rxba, reoPool, kickoutEnds, pollAdapt;
   char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
 };
 Args gArgs;
@@ -349,6 +350,7 @@ void readArgs()
   gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
   // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
   gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
+  gArgs.pollAdapt = bootArg("sm8750-wifi-poll-adapt", 1) ? 1 : 0;
   // sm8750-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
   // menu's snapshot; by default 120 with the menu binding on (sm8750-wifi-apple80211=1), 0 (only a fast pass's one) without.
   gArgs.apple80211 = bootArg("sm8750-wifi-apple80211", 0);
@@ -3733,6 +3735,26 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 struct sysctl_oid gOidNativeBoot;
 
+uint32_t gPollAdaptWanted = 1;
+uint64_t gLastTrafficUs = 0;
+
+int sysctlPollAdapt(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gPollAdaptWanted, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming != 0 && incoming != 1) return EINVAL;
+  __atomic_store_n(&gPollAdaptWanted, uint32_t(incoming), __ATOMIC_RELEASE);
+  IOLog("Sm8750Wifi: machdep.sm8750_wifi_poll_adapt=%d (%s)\n", incoming,
+        incoming ? "adaptive 250us..6000us" : "legacy fixed 2000us");
+  return 0;
+}
+struct sysctl_oid gOidPollAdapt;
+
 }  // namespace
 
 // The Apple80211 front end lives in Sm8750WifiEthernet.cpp.  SET 20 is parsed there
@@ -3894,6 +3916,19 @@ void registerPsSysctl()
   gOidPs.oid_version = SYSCTL_OID_VERSION;
   gOidPs.oid_refcnt = 0;
   sysctl_register_oid(&gOidPs);
+  __atomic_store_n(&gPollAdaptWanted, gArgs.pollAdapt ? 1u : 0u, __ATOMIC_RELEASE);
+  gOidPollAdapt.oid_parent = &sysctl__machdep_children;
+  gOidPollAdapt.oid_number = OID_AUTO;
+  gOidPollAdapt.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidPollAdapt.oid_arg1 = nullptr;
+  gOidPollAdapt.oid_arg2 = 0;
+  gOidPollAdapt.oid_name = "sm8750_wifi_poll_adapt";
+  gOidPollAdapt.oid_handler = sysctlPollAdapt;
+  gOidPollAdapt.oid_fmt = "I";
+  gOidPollAdapt.oid_descr = "Sm8750Wifi adaptive WBM/RX poll cadence: 0 fixed 2ms, 1 adaptive 250us..6000us";
+  gOidPollAdapt.oid_version = SYSCTL_OID_VERSION;
+  gOidPollAdapt.oid_refcnt = 0;
+  sysctl_register_oid(&gOidPollAdapt);
 }
 
 void registerJoinSysctl()
@@ -6675,6 +6710,8 @@ void level8Turn(uint64_t now)
     level8EarlyInput(batch);
     // AWDL's receive (the MD/MO selection on or being taken back) puts en0 behind dpAllowEn0Frame; otherwise the station's
     // data path alone.
+    const uint32_t rxBefore = gDp.st.rxEntries;
+    const uint32_t txCompBefore = gDp.st.txCompletions;
     const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
     const bool strictEn0 = awdlRx || (gAwdlBridge && gAwdlBridge->rxFilterDirty());
     dpAwdlRx(gDp, strictEn0);
@@ -6693,6 +6730,7 @@ void level8Turn(uint64_t now)
         level8Deliver(kind, frame, length, csumValid, now, batch);
       });
     }
+    if (gDp.st.rxEntries != rxBefore || gDp.st.txCompletions != txCompBefore) gLastTrafficUs = nowUs();
   }
   level8Follow(now);
   level8Requests(now);

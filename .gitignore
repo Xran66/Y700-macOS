@@ -1,5 +1,66 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
-/out/
-/cache/
+# Strict binary & proprietary-asset blocklist
+# This repository is SOURCE & TOOLING ONLY.
+# NEVER commit Apple KDK/macOS images, Lenovo/Qualcomm stock firmware, or build outputs.
+
+# macOS / OS artifacts
+.DS_Store
+._*
+Thumbs.db
+
+# Python / build caches
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Proprietary images, firmware blobs, and flash payloads (HARD BLOCKED)
+*.img
+*.img.*
+*.sparse
+*.dmg
+*.pkg
+*.ipsw
+*.bin
+*.BIN
+*.mbn
+*.elf
+*.fw
+*.fat
+*.fd
+*.dtb
+*.dtbo
+*.raw
+*.tar
+*.tar.*
+*.zst
+*.gz
+*.xz
+*.zip
+*.7z
+*.pem
+*.key
+*.p12
+*.crt
+*.cer
+BOOT.BIN*
+*.manifest.json
+
+# Local working directories & personal config overrides
+.build/
+tools/*/build/
+work/
+workdir/
+stage2b/
+releases/
+extracted/
+firmware/
+.env
+.env.*
+local_config.toml
+*.local.sh
+*.bak
+*.pre-guard.bak

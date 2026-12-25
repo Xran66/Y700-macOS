@@ -25,7 +25,7 @@ def build(work):
     obj = work / 'ErhaiCameraExtension.o'
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3',
              '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-fblocks',
-             '-I', str(source), '-I', str(driver)]
+             '-I', str(source), '-I', str(driver)] + (['-DERHAI_BOARD_ELDEN=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else [])
     subprocess.run([cc, *flags, '-c', str(source / 'ErhaiCameraExtension.m'), '-o', str(obj)], check=True)
 
     root = work / 'install'
@@ -46,7 +46,7 @@ def build(work):
 
     info = {
         'CFBundleDevelopmentRegion': 'en',
-        'CFBundleDisplayName': 'Erhai Camera',
+        'CFBundleDisplayName': 'Legion Y700 Camera' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Erhai Camera',
         'CFBundleExecutable': EXEC_NAME,
         'CFBundleIdentifier': BUNDLE_ID,
         'CFBundleInfoDictionaryVersion': '6.0',
@@ -54,7 +54,7 @@ def build(work):
         'CFBundlePackageType': 'SYSX',
         'CFBundleSupportedPlatforms': ['MacOSX'],
         'LSMinimumSystemVersion': '14.0',
-        'NSSystemExtensionUsageDescription': 'Provides the built-in front and back cameras on OnePlus Pad 2 Pro.',
+        'NSSystemExtensionUsageDescription': 'Provides the built-in front and rear cameras on Lenovo Legion Y700 Gen 4.' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Provides the built-in front and back cameras on OnePlus Pad 2 Pro.',
         'CMIOExtension': {
             'CMIOExtensionMachServiceName': BUNDLE_ID,
         },

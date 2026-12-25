@@ -36,6 +36,7 @@
 #include "ProjectDisk.h"
 #include <IOKit/storage/IOStorage.h>
 #include "PowerHold.h"
+#include "EldenSdhc.h"
 #include "../block-io/BlockIOQueue.h"
 #include <Sm8750PowerContract.h>   // The Data disk's part of a system sleep (native-ufs-suspend=1, PowerHold.h)
 
@@ -65,6 +66,12 @@ int native_ufs_store_submit_pages_batch_async(int, int, uint64_t, uint32_t, void
                                               void (*)(void *, int, bool), void *);
 void native_ufs_perf_snapshot(uint64_t out[6]);
 int native_ufs_store_sync(void);
+int native_ufs_esp_bounds(uint64_t *firstLba, uint64_t *blocks);
+int native_ufs_esp_rw_active(void);
+void native_ufs_esp_set_notify(void (*fn)(void));
+int native_ufs_esp_read(uint64_t relLba, uint32_t blocks, void *dst);
+int native_ufs_esp_write(uint64_t relLba, uint32_t blocks, const void *src);
+int native_ufs_esp_sync(void);
 unsigned native_ufs_store_gpt_check(void);
 // Unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command (NativeUfs, RootUnmap.h).
 int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **);
@@ -898,7 +905,389 @@ public:
 };
 OSDefineMetaClassAndStructors(NativeProjectDisk, IOBlockStorageDevice)
 
+// Leased Read-Only-by-Default block device for LUN0 macos_esp (4096-byte sectors, Content Hint = EFI).
+class EldenEspDisk;
+static EldenEspDisk *gEldenEspDisk = nullptr;
+
+class EldenEspDisk : public IOBlockStorageDevice {
+  OSDeclareDefaultStructors(EldenEspDisk)
+  uint64_t espFirst = 0, espBlocks = 0;
+  static constexpr uint32_t kBlkBytes = 4096u, kChunkBlocks = 64u;
+  uint8_t *bounce = nullptr;
+  IOLock *ioLock = nullptr;
+public:
+  bool configure(uint64_t firstLba, uint64_t blocks) {
+    if (firstLba < 6000000ULL || !blocks) return false;
+    ioLock = IOLockAlloc();
+    bounce = static_cast<uint8_t *>(IOMallocZero(size_t(kChunkBlocks) * kBlkBytes));
+    if (!ioLock || !bounce) return false;
+    espFirst = firstLba;
+    espBlocks = blocks;
+    return true;
+  }
+  void free() override {
+    if (gEldenEspDisk == this) { native_ufs_esp_set_notify(nullptr); gEldenEspDisk = nullptr; }
+    if (bounce) { IOFree(bounce, size_t(kChunkBlocks) * kBlkBytes); bounce = nullptr; }
+    if (ioLock) { IOLockFree(ioLock); ioLock = nullptr; }
+    IOBlockStorageDevice::free();
+  }
+  void notifyMediaChanged() {
+    messageClients(kIOMessageMediaParametersHaveChanged);
+  }
+  IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
+  IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
+  UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
+  char *getVendorString() override { return const_cast<char *>("Elden"); }
+  char *getProductString() override { return const_cast<char *>("macos_esp OTA"); }
+  char *getRevisionString() override { return const_cast<char *>("1.0"); }
+  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("lease-gated FAT32 ESP"); }
+  IOReturn reportBlockSize(UInt64 *value) override { *value = kBlkBytes; return kIOReturnSuccess; }
+  IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = espBlocks ? espBlocks - 1 : 0; return kIOReturnSuccess; }
+  IOReturn reportMediaState(bool *present, bool *changed) override {
+    if (present) *present = (espBlocks != 0);
+    if (changed) *changed = false;
+    return kIOReturnSuccess;
+  }
+  IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection(bool *value) override { *value = (native_ufs_esp_rw_active() == 0); return kIOReturnSuccess; }
+  IOReturn doSynchronizeCache() override {
+    return native_ufs_esp_sync() ? kIOReturnSuccess : kIOReturnIOError;
+  }
+  IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+  IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+  IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, IOStorageAttributes *,
+      IOStorageCompletion *completion) override {
+    if (!buffer || !completion || !completion->action || !count || block >= espBlocks || count > espBlocks - block ||
+        buffer->getLength() < count * kBlkBytes) return kIOReturnBadArgument;
+    const IODirection dir = buffer->getDirection();
+    if (dir != kIODirectionIn && dir != kIODirectionOut) return kIOReturnBadArgument;
+    const bool isWrite = (dir == kIODirectionOut);
+    if (isWrite && !native_ufs_esp_rw_active()) {
+      IOStorage::complete(completion, kIOReturnNotWritable, 0);
+      return kIOReturnSuccess;
+    }
+    if (!ioLock || !bounce) {
+      IOStorage::complete(completion, kIOReturnNotReady, 0);
+      return kIOReturnSuccess;
+    }
+    uint64_t done = 0;
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(ioLock);
+    while (done < count) {
+      const uint32_t take = (count - done > kChunkBlocks) ? kChunkBlocks : uint32_t(count - done);
+      const uint32_t bytes = take * kBlkBytes;
+      if (isWrite) {
+        if (!native_ufs_esp_rw_active()) { rc = kIOReturnNotWritable; break; }
+        if (buffer->readBytes(done * kBlkBytes, bounce, bytes) != bytes) { rc = kIOReturnIOError; break; }
+        if (!native_ufs_esp_write(block + done, take, bounce)) {
+          rc = native_ufs_esp_rw_active() ? kIOReturnIOError : kIOReturnNotWritable;
+          break;
+        }
+      } else {
+        if (!native_ufs_esp_read(block + done, take, bounce)) { rc = kIOReturnIOError; break; }
+        if (buffer->writeBytes(done * kBlkBytes, bounce, bytes) != bytes) { rc = kIOReturnIOError; break; }
+      }
+      done += take;
+    }
+    IOLockUnlock(ioLock);
+    IOStorage::complete(completion, rc, done * kBlkBytes);
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors(EldenEspDisk, IOBlockStorageDevice)
+
+static void eldenEspLeaseChanged(void) {
+  if (EldenEspDisk *d = gEldenEspDisk) d->notifyMediaChanged();
+}
+
+static void publishEldenEspDisk(IOService *provider) {
+  uint64_t first = 0, blocks = 0;
+  if (!provider || !native_ufs_esp_bounds(&first, &blocks)) return;
+  EldenEspDisk *disk = OSTypeAlloc(EldenEspDisk);
+  bool attached = false;
+  if (disk && disk->init(nullptr) && disk->configure(first, blocks) && (attached = disk->attach(provider)) && disk->start(provider)) {
+    markInternalStorage(disk, "UFS");
+    disk->setProperty("EldenEspDevice", kOSBooleanTrue);
+    disk->setProperty("Content Hint", "EFI");
+    disk->setProperty("EldenEspFirstLba", first, 64);
+    disk->setProperty("EldenEspBlocks", blocks, 64);
+    gEldenEspDisk = disk;
+    native_ufs_esp_set_notify(eldenEspLeaseChanged);
+    disk->registerService();
+    IOLog("NativeRamBlock: EldenEspDisk published (macos_esp LBA %llu..%llu, %llu MiB, default RO)\n",
+          first, first + blocks - 1, (blocks * 4096ULL) >> 20);
+    return;
+  }
+  if (attached) disk->detach(provider);
+  if (disk) disk->release();
+}
+
 // The attached and started disk, not yet registered; nullptr (and a log line) when the bytes are no packed disk.
+
+// Source-level TB322FC SM8750 SDCC2 microSD / TF Card block device (read-only by default: elden-sdhc=1; RW opt-in: elden-sdhc=2).
+class EldenSdhcDisk;
+static EldenSdhcDisk *gEldenSdhcDisk = nullptr;
+
+class EldenSdhcDisk : public IOBlockStorageDevice {
+  OSDeclareDefaultStructors(EldenSdhcDisk)
+  elden_sdhc::Controller ctrl;
+  bool threadStarted = false;
+  bool lastCdRaw = false;
+  bool probeLatched = false;
+
+  void publishTelemetryLocked() {
+    char buf[128];
+    if (ctrl.cardPresent) {
+      snprintf(buf, sizeof(buf), "READY mode=%s mid=0x%02x pnm=%s sec=%llu %ubit %uMHz mbr=0x%04x",
+               elden_sdhc::allowWriteForMode(ctrl.mode) ? "rw" : "ro",
+               ctrl.cidMid, ctrl.cidPnm, ctrl.totalSectors, ctrl.busBits, ctrl.busClockHz / 1000000u, ctrl.mbrSig);
+    } else if (ctrl.ejected) {
+      snprintf(buf, sizeof(buf), "EJECTED mode=%s cd=%u", elden_sdhc::allowWriteForMode(ctrl.mode) ? "rw" : "ro", ctrl.cdIoLast & 1u);
+    } else {
+      snprintf(buf, sizeof(buf), "NO_CARD mode=%s step=%s err=0x%x cd=%u",
+               elden_sdhc::allowWriteForMode(ctrl.mode) ? "rw" : "ro", ctrl.lastStep, ctrl.lastErr, ctrl.cdIoLast & 1u);
+    }
+    setProperty("EldenSdhcStatus", buf);
+    setProperty("EldenSdhcMode", elden_sdhc::allowWriteForMode(ctrl.mode) ? "rw" : "ro");
+    setProperty("EldenSdhcCardPresent", ctrl.cardPresent ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("EldenSdhcSectors", ctrl.totalSectors, 64);
+    setProperty("EldenSdhcErrors", ctrl.ioErrors, 64);
+  }
+
+  static void pollThreadEntry(void *arg, wait_result_t) {
+    thread_set_thread_name(current_thread(), "elden-sdhc-cd");
+    static_cast<EldenSdhcDisk *>(arg)->pollLoop();
+  }
+
+  void pollLoop() {
+    while (true) {
+      IOSleep(500);
+      if (__atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE) || ctrl.suspended) continue;
+      bool notify = false;
+      bool online = false;
+      IOLockLock(ctrl.lock);
+      if (!ctrl.suspended && ctrl.hwMapped) {
+        const bool cd = ctrl.readCardDetectRaw();
+        if (cd != lastCdRaw) {
+          IOSleep(150);
+          const bool cdStable = ctrl.readCardDetectRaw();
+          if (cdStable != lastCdRaw) {
+            lastCdRaw = cdStable;
+            probeLatched = false;
+            ctrl.ejected = false;
+            if (ctrl.cardPresent) {
+              IOLog("EldenSdhc: card removed (cd=%d)\n", cdStable ? 1 : 0);
+              ctrl.powerDownCardLocked();
+              publishTelemetryLocked();
+              notify = true;
+              online = false;
+            } else {
+              bool ok = ctrl.initCardLocked();
+              if (!ok) { IOSleep(40); ok = ctrl.initCardLocked(); }
+              if (ok) {
+                publishTelemetryLocked();
+                notify = true;
+                online = true;
+              } else {
+                IOLog("EldenSdhc: hotplug probe idle (cd=%d step=%s err=0x%x)\n", cdStable ? 1 : 0, ctrl.lastStep, ctrl.lastErr);
+                ctrl.powerDownCardLocked();
+                probeLatched = true;
+                publishTelemetryLocked();
+              }
+            }
+          }
+        }
+      }
+      IOLockUnlock(ctrl.lock);
+      if (notify) {
+        messageClients(kIOMessageMediaStateHasChanged,
+                       reinterpret_cast<void *>(static_cast<uintptr_t>(online ? 1u : 0u)));
+      }
+    }
+  }
+
+public:
+  bool configure(uint32_t mode) {
+    if (!ctrl.initHw(mode)) return false;
+    IOLockLock(ctrl.lock);
+    lastCdRaw = (ctrl.cdIoLast & 1u) != 0u;
+    probeLatched = !ctrl.cardPresent;
+    publishTelemetryLocked();
+    IOLockUnlock(ctrl.lock);
+    return true;
+  }
+
+  void startPolling() {
+    if (threadStarted) return;
+    thread_t t = nullptr;
+    if (kernel_thread_start(pollThreadEntry, this, &t) == KERN_SUCCESS) {
+      threadStarted = true;
+      thread_deallocate(t);
+    }
+  }
+
+  void onPowerState(bool wake) {
+    if (!ctrl.lock || !ctrl.hwMapped) return;
+    if (!wake) {
+      __atomic_store_n(&ctrl.suspending, 1u, __ATOMIC_RELEASE);
+      IOLockLock(ctrl.lock);
+      if (!ctrl.suspended) {
+        ctrl.suspended = true;
+        ctrl.wasPresentBeforeSleep = ctrl.cardPresent;
+        ctrl.quiesceForSleepLocked();
+        IOLog("EldenSdhc: suspend (wasPresent=%d)\n", ctrl.wasPresentBeforeSleep ? 1 : 0);
+      }
+      IOLockUnlock(ctrl.lock);
+      return;
+    }
+    bool notifyOffline = false;
+    IOLockLock(ctrl.lock);
+    if (ctrl.suspended) {
+      ctrl.wr32(ctrl.tlmmCdBase, elden_sdhc::kTlmmGpioCfg, elden_sdhc::kTlmmCdCfgInputPu);
+      IODelay(200);
+      if (ctrl.wasPresentBeforeSleep) {
+        if (ctrl.readCardDetectRaw()) {
+          ctrl.hwQuiesced = false;
+          bool ok = ctrl.initCardLocked();
+          if (!ok) { IOSleep(30); ok = ctrl.initCardLocked(); }
+          if (!ok) { ctrl.powerDownCardLocked(); notifyOffline = true; }
+        } else {
+          ctrl.powerDownCardLocked();
+          notifyOffline = true;
+        }
+      }
+      ctrl.suspended = false;
+      ctrl.wasPresentBeforeSleep = false;
+      publishTelemetryLocked();
+      IOLog("EldenSdhc: resume (present=%d)\n", ctrl.cardPresent ? 1 : 0);
+    }
+    IOLockUnlock(ctrl.lock);
+    __atomic_store_n(&ctrl.suspending, 0u, __ATOMIC_RELEASE);
+    if (notifyOffline) messageClients(kIOMessageMediaStateHasChanged, reinterpret_cast<void *>(static_cast<uintptr_t>(0u)));
+  }
+
+  void free() override {
+    if (gEldenSdhcDisk == this) gEldenSdhcDisk = nullptr;
+    ctrl.teardown();
+    IOBlockStorageDevice::free();
+  }
+
+  IOReturn doEjectMedia() override {
+    if (!ctrl.lock) return kIOReturnNotReady;
+    IOLockLock(ctrl.lock);
+    ctrl.ejected = true;
+    ctrl.powerDownCardLocked();
+    publishTelemetryLocked();
+    IOLockUnlock(ctrl.lock);
+    messageClients(kIOMessageMediaStateHasChanged, reinterpret_cast<void *>(static_cast<uintptr_t>(0u)));
+    return kIOReturnSuccess;
+  }
+  IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
+  UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
+  char *getVendorString() override { return const_cast<char *>("Lenovo"); }
+  char *getProductString() override { return ctrl.productStr; }
+  char *getRevisionString() override { return const_cast<char *>("1.0"); }
+  char *getAdditionalDeviceInfoString() override {
+    return const_cast<char *>(elden_sdhc::allowWriteForMode(ctrl.mode) ? "SM8750 SDCC2 PIO RW" : "SM8750 SDCC2 RO");
+  }
+  IOReturn reportBlockSize(UInt64 *value) override { *value = elden_sdhc::kBlockSize; return kIOReturnSuccess; }
+  IOReturn reportEjectability(bool *value) override { *value = true; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = ctrl.totalSectors ? ctrl.totalSectors - 1 : 0; return kIOReturnSuccess; }
+  IOReturn reportMediaState(bool *present, bool *changed) override {
+    if (present) *present = ctrl.cardPresent;
+    if (changed) *changed = false;
+    return kIOReturnSuccess;
+  }
+  IOReturn reportRemovability(bool *value) override { *value = true; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection(bool *value) override {
+    *value = !elden_sdhc::allowWriteForMode(ctrl.mode);
+    return kIOReturnSuccess;
+  }
+  IOReturn doSynchronizeCache() override { return kIOReturnSuccess; }
+  IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return kIOReturnSuccess; }
+  IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+
+  IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, IOStorageAttributes *,
+      IOStorageCompletion *completion) override {
+    if (!buffer || !completion || !completion->action || !count) return kIOReturnBadArgument;
+    const IODirection dir = buffer->getDirection();
+    if (dir != kIODirectionIn && dir != kIODirectionOut) return kIOReturnBadArgument;
+    const bool isWrite = (dir == kIODirectionOut);
+    if (isWrite && !elden_sdhc::allowWriteForMode(ctrl.mode)) {
+      IOStorage::complete(completion, kIOReturnNotWritable, 0);
+      return kIOReturnSuccess;
+    }
+    if (!ctrl.lock || !ctrl.ioBuf || __atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE)) {
+      IOStorage::complete(completion, kIOReturnNotReady, 0);
+      return kIOReturnSuccess;
+    }
+    uint64_t done = 0;
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(ctrl.lock);
+    if (!ctrl.cardPresent || ctrl.suspended || block >= ctrl.totalSectors || count > ctrl.totalSectors - block ||
+        buffer->getLength() < count * elden_sdhc::kBlockSize) {
+      rc = ctrl.cardPresent ? kIOReturnBadArgument : kIOReturnNoMedia;
+    } else {
+      while (done < count) {
+        const uint32_t take = (count - done > elden_sdhc::kMaxChunkBlocks) ? elden_sdhc::kMaxChunkBlocks : uint32_t(count - done);
+        const uint32_t bytes = take * elden_sdhc::kBlockSize;
+        if (isWrite) {
+          if (buffer->readBytes(done * elden_sdhc::kBlockSize, ctrl.ioBuf, bytes) != bytes ||
+              !ctrl.transferBlocksLocked(block + done, take, false, ctrl.ioBuf)) {
+            ++ctrl.ioErrors;
+            rc = kIOReturnIOError;
+            break;
+          }
+          ctrl.ioWrites += take;
+        } else {
+          if (!ctrl.transferBlocksLocked(block + done, take, true, ctrl.ioBuf) ||
+              buffer->writeBytes(done * elden_sdhc::kBlockSize, ctrl.ioBuf, bytes) != bytes) {
+            ++ctrl.ioErrors;
+            rc = kIOReturnIOError;
+            break;
+          }
+          ctrl.ioReads += take;
+        }
+        done += take;
+      }
+    }
+    IOLockUnlock(ctrl.lock);
+    IOStorage::complete(completion, rc, done * elden_sdhc::kBlockSize);
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors(EldenSdhcDisk, IOBlockStorageDevice)
+
+static void eldenSdhcPowerState(bool wake) {
+  if (EldenSdhcDisk *d = gEldenSdhcDisk) d->onPowerState(wake);
+}
+
+static void publishEldenSdhcDisk(IOService *provider) {
+  uint32_t mode = 0;
+  if (!provider || !PE_parse_boot_argn("elden-sdhc", &mode, sizeof(mode)) || mode == 0) return;
+  if (mode > elden_sdhc::kModeReadWrite) mode = elden_sdhc::kModeReadOnly;
+  EldenSdhcDisk *disk = OSTypeAlloc(EldenSdhcDisk);
+  bool attached = false;
+  if (disk && disk->init(nullptr) && disk->configure(mode) && (attached = disk->attach(provider)) && disk->start(provider)) {
+    if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
+      if (OSString *ic = OSString::withCString("Secure Digital")) { proto->setObject("Physical Interconnect", ic); ic->release(); }
+      if (OSString *loc = OSString::withCString("External")) { proto->setObject("Physical Interconnect Location", loc); loc->release(); }
+      disk->setProperty("Protocol Characteristics", proto);
+      proto->release();
+    }
+    disk->setProperty("EldenSdhcDevice", kOSBooleanTrue);
+    gEldenSdhcDisk = disk;
+    disk->registerService();
+    disk->startPolling();
+    return;
+  }
+  if (attached) disk->detach(provider);
+  if (disk) disk->release();
+}
+
 static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, uint64_t bytes)
 {
   NativeProjectDisk *disk = OSTypeAlloc(NativeProjectDisk);
@@ -939,6 +1328,8 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
     if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
   }
   ram->attachStore();
+  publishEldenEspDisk(ram->getProvider());
+  publishEldenSdhcDisk(ram->getProvider());
   ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
   ram->registerService();
   ram->release();
@@ -1528,6 +1919,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
   } else if (state == sm8750power::kOff) {
     const bool wasHeld = power.held;
     const uint64_t t0 = mach_absolute_time();
+    eldenSdhcPowerState(false);
     const bool held = power.off(store, overlay.active && !overlay.readOnly);
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -1538,6 +1930,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
       IOLog("NativeRamBlock: suspend: the store's cache sync FAILED (%llu us): the Data disk keeps running and NativeUfs leaves the "
             "link up for this sleep\n", ns / 1000);
   } else if (power.on()) {
+    eldenSdhcPowerState(true);
     IOLockWakeup(gate, &power, false);
     IOLog("NativeRamBlock: resume %u: requests released (%llu waits across the sleep)\n", power.holds, powerWaits);
   }

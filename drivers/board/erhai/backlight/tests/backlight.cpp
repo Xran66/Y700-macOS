@@ -339,8 +339,184 @@ static void testRequestDeduplication()
   CHECK(e2e.seq == 2u && hw.writes.empty());
 }
 
+
+struct FakeAw99706 {
+  bool hwen = true;
+  uint8_t regs[0x20]{};
+  std::vector<std::pair<uint8_t, uint8_t>> writes;
+  unsigned failNextReads = 0;
+  unsigned failNextWrites = 0;
+
+  FakeAw99706() {
+    regs[0x00] = 0x01;  // I2C mode
+    regs[0x04] = 0x20 | 0x08;  // reserved high nibble 0x20 + hi=0x08
+    regs[0x05] = 0x00;  // code = 0x800 (2048)
+    regs[0x07] = 0x01;  // cfg7
+    regs[0x0d] = 0xf8;  // enabled (0x80) | LED1..4 (0x78)
+    regs[0x10] = 0x00;  // flags
+    regs[0x11] = 0x07;  // AW99706 chip ID
+    regs[0x12] = 0x00;  // open fault
+    regs[0x13] = 0x00;  // short fault
+  }
+
+  bool hwenHigh() const { return hwen; }
+  bool read(uint8_t reg, uint8_t &val) {
+    if (!aw99706ReadableReg(reg)) return false;
+    if (failNextReads > 0) { --failNextReads; return false; }
+    val = regs[reg];
+    return true;
+  }
+  bool write(uint8_t reg, uint8_t val) {
+    if (!aw99706WritableReg(reg)) return false;
+    if (failNextWrites > 0) { --failNextWrites; return false; }
+    writes.push_back({reg, val});
+    regs[reg] = val;
+    return true;
+  }
+};
+
+static void testAw99706InspectAndGuardrails()
+{
+  FakeAw99706 hw;
+  Aw99706State st{};
+  CHECK(inspectAw99706(hw, st));
+  CHECK(st.ready && !st.failed && st.on() && st.code == 2048u);
+  CHECK(st.cfg4Reserved == 0x20u && st.ledConfig == 0x78u);
+
+  // Wrong chip ID must refuse takeover with zero writes
+  FakeAw99706 badId;
+  badId.regs[0x11] = 0x99;
+  Aw99706State stBad{};
+  CHECK(!inspectAw99706(badId, stBad));
+  CHECK(!stBad.ready && stBad.failed && stBad.lastError == -3 && badId.writes.empty());
+
+  // HWEN low must refuse takeover
+  FakeAw99706 hwenLow;
+  hwenLow.hwen = false;
+  CHECK(!inspectAw99706(hwenLow, stBad));
+  CHECK(stBad.lastError == -7 && hwenLow.writes.empty());
+
+  // Persistent LED open/short fault must refuse takeover
+  FakeAw99706 faulted;
+  faulted.regs[0x12] = 0x01;
+  CHECK(!inspectAw99706(faulted, stBad));
+  CHECK(stBad.lastError == -5 && faulted.writes.empty());
+
+  // Boot-time clear-on-read latch (open=0x3c, flags=0x9 -> clears to 0 on 2nd read) must succeed
+  struct ClearOnReadAw : FakeAw99706 {
+    bool read(uint8_t reg, uint8_t &val) {
+      if (!FakeAw99706::read(reg, val)) return false;
+      if (reg == 0x10 || reg == 0x12 || reg == 0x13) regs[reg] = 0;
+      return true;
+    }
+  } latched;
+  latched.regs[0x12] = 0x3c;
+  latched.regs[0x10] = 0x09;
+  Aw99706State stLatched{};
+  CHECK(inspectAw99706(latched, stLatched));
+  CHECK(stLatched.ready && stLatched.code == 2048u && stLatched.observedOpen == 0u && stLatched.observedFlags == 0u);
+}
+
+static void testAw99706DimSleepAndWakeSequence()
+{
+  FakeAw99706 hw;
+  Aw99706State st{};
+  CHECK(inspectAw99706(hw, st));
+
+  // 1. Dim to 12-bit code 0x3ab (939), preserving cfg4 reserved nibble 0x20 and LED config 0x78
+  CHECK(applyAw99706(hw, 0x3abu, true, st));
+  CHECK(st.on() && st.code == 0x3abu && hw.regs[0x04] == 0x23u && hw.regs[0x05] == 0xabu && hw.regs[0x0d] == 0xf8u);
+
+  // 2. Sleep off: MUST clear bit 7 of 0x0d BEFORE zeroing 0x04/0x05, leaving panel fully dark
+  hw.writes.clear();
+  CHECK(applyAw99706(hw, 0u, false, st));
+  CHECK(st.fullyOff() && hw.regs[0x0d] == 0x78u && hw.regs[0x04] == 0x20u && hw.regs[0x05] == 0x00u);
+  CHECK(hw.writes.size() == 3u && hw.writes[0].first == 0x0du && hw.writes[0].second == 0x78u);
+
+  char line[160]{};
+  formatAw99706SleepLine(line, sizeof(line), 7u, true, st);
+  CHECK(std::strstr(line, "sleep #7: aw99706 off") != nullptr);
+
+  // 3. Wake back to 0xfff (4095): MUST program 0x04/0x05 BEFORE setting bit 7 of 0x0d
+  hw.writes.clear();
+  CHECK(applyAw99706(hw, 4095u, true, st));
+  CHECK(st.on() && st.code == 4095u && hw.regs[0x04] == 0x2fu && hw.regs[0x05] == 0xffu && hw.regs[0x0d] == 0xf8u);
+  CHECK(hw.writes.size() == 3u && hw.writes[0].first == 0x04u && hw.writes[1].first == 0x05u && hw.writes[2].first == 0x0du);
+}
+
+static void testAw99706RetryAndFaultStop()
+{
+  FakeAw99706 hw;
+  Aw99706State st{};
+  CHECK(inspectAw99706(hw, st));
+
+  PolicyState pol{};
+  pol.ready = true;
+  pol.displayPower = true;
+  pol.systemAwake = true;
+  pol.target = 1000u;
+  pol.seq = 1u;
+
+  // Transient write failure recovers on retry
+  hw.failNextWrites = 1;
+  bool ok = syncAw99706(
+      hw, st,
+      [&](bool &r, unsigned &c, bool &o, uint64_t &s) { r = pol.ready; c = pol.wantCode(); o = pol.wantOn(); s = pol.seq; },
+      [&](uint64_t seq, bool applied, unsigned, bool, const Aw99706State &) { pol.appliedSeq = seq; pol.appliedOk = applied; });
+  CHECK(ok && pol.appliedOk && st.code == 1000u);
+
+  // Mid-flight LED short fault aborts immediately without writing
+  hw.regs[0x13] = 0x02;
+  hw.writes.clear();
+  pol.target = 1500u;
+  ++pol.seq;
+  ok = syncAw99706(
+      hw, st,
+      [&](bool &r, unsigned &c, bool &o, uint64_t &s) { r = pol.ready; c = pol.wantCode(); o = pol.wantOn(); s = pol.seq; },
+      [&](uint64_t seq, bool applied, unsigned, bool, const Aw99706State &) { pol.appliedSeq = seq; pol.appliedOk = applied; });
+  CHECK(!ok && !pol.appliedOk && st.lastError == -5 && hw.writes.empty());
+}
+
+static void testAw99706WakeLatchClearOnRead()
+{
+  // 1. Transient clear-on-read wake latch (open=0x3c, flags=0x09 -> clears on 2nd read) MUST succeed on applyAw99706().
+  struct WakeLatchAw : FakeAw99706 {
+    bool clearOnRead = true;
+    bool read(uint8_t reg, uint8_t &val) {
+      if (!FakeAw99706::read(reg, val)) return false;
+      if (clearOnRead && (reg == 0x10 || reg == 0x12 || reg == 0x13)) regs[reg] = 0;
+      return true;
+    }
+  } hw;
+
+  Aw99706State st{};
+  CHECK(inspectAw99706(hw, st));
+  CHECK(applyAw99706(hw, 0u, false, st));  // sleep off
+  CHECK(st.fullyOff());
+
+  // Simulate AW99706 latching boost-transition bits upon wake before first applyAw99706() write.
+  hw.regs[0x12] = 0x3c;
+  hw.regs[0x10] = 0x09;
+  hw.writes.clear();
+  CHECK(applyAw99706(hw, 1313u, true, st));
+  CHECK(st.on() && st.code == 1313u && st.lastError == 0 && !st.failed);
+  CHECK(st.observedOpen == 0u && st.observedShort == 0u && st.observedFlags == 0u);
+  CHECK(hw.writes.size() == 3u && hw.writes[2].first == 0x0du && hw.writes[2].second == 0xf8u);
+
+  // 2. Persistent LED short fault (remains non-zero on 2nd read) MUST still abort with -5 and ZERO writes!
+  hw.clearOnRead = false;
+  hw.regs[0x13] = 0x02;
+  hw.writes.clear();
+  CHECK(!applyAw99706(hw, 2000u, true, st));
+  CHECK(st.failed && st.lastError == -5 && st.observedShort == 0x02u && hw.writes.empty());
+}
+
 int main()
 {
+  testAw99706InspectAndGuardrails();
+  testAw99706DimSleepAndWakeSequence();
+  testAw99706RetryAndFaultStop();
+  testAw99706WakeLatchClearOnRead();
   testSleepForcesOffEvenWithLitDisplayPower();
   testDarkWakeStaysOffThenDisplayOnRestores();
   testRetryAndFailureReporting();

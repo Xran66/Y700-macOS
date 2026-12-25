@@ -21,6 +21,7 @@
 #include "DpuSurvey.h"
 
 namespace sm8750dpu {
+extern volatile uint32_t gDpuActiveHz;
 namespace slices {
 
 // ------------------------------------------------------------------------------------------------- facts the slices add

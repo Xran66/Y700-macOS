@@ -160,6 +160,8 @@ int numberProperty(IOService *s, const char *key)
 // ---------------------------------------------------------------------------------------------------------------- sysctls
 volatile uint32_t gLidArm;
 volatile uint32_t gLpm;                 // machdep.sm8750_policy_lpm
+volatile uint32_t gSleepDeferMs;        // machdep.sm8750_policy_sleep_defer (0=off, 500..6000 ms)
+volatile uint32_t gSleepAckSeq;         // machdep.sm8750_policy_sleep_ack (root writes seq to trigger sleep)
 IOLock *gStatusLock;
 char gStatus[640] = "starting\n";
 void kickFromSysctl();
@@ -198,7 +200,33 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 
 // machdep.sm8750_policy (read only) and machdep.sm8750_policy_lpm (root writes), registered at start. Filled in at run time rather
 // than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e.
-struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm;
+int sysctlSleepDefer(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int v = int(__atomic_load_n(&gSleepDeferMs, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &v, 0, req);
+  if (err || !req->newptr) return err;
+  if (v < 0) return EINVAL;
+  const uint32_t clamped = clampSleepDeferMs(uint32_t(v));
+  __atomic_store_n(&gSleepDeferMs, clamped, __ATOMIC_RELEASE);
+  note("power sleep defer watchdog %u ms (%s)", clamped, clamped ? "armed" : "off");
+  kickFromSysctl();
+  return 0;
+}
+
+int sysctlSleepAck(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int v = int(__atomic_load_n(&gSleepAckSeq, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &v, 0, req);
+  if (err || !req->newptr) return err;
+  if (v < 0) return EINVAL;
+  if (v > 0) {
+    __atomic_store_n(&gSleepAckSeq, uint32_t(v), __ATOMIC_RELEASE);
+    kickFromSysctl();
+  }
+  return 0;
+}
+
+struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm, gOidSleepDefer, gOidSleepAck;
 
 }  // namespace
 
@@ -234,7 +262,7 @@ class Sm8750Policy : public IOService {
   bool start(IOService *provider) override;
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
-  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32 };   // what woke the thread (log)
+  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32, kPowerKey = 64 };   // what woke the thread (log)
   void kick(uint32_t bits);
 
  private:
@@ -257,6 +285,7 @@ class Sm8750Policy : public IOService {
   Config fConfig;
   Engine fEngine{Config()};
   IOLock *fLock = nullptr;
+  IOLock *fEngineLock = nullptr;
   uint32_t fPending = 0;
   IOService *fKeyboard = nullptr, *fPowerSource = nullptr, *fGpu = nullptr;   // retained once found
   // NativeGopDisplay (the panel's): retained once found, its messages listened to; one with sm8750-display-power-messages replaces
@@ -273,6 +302,7 @@ class Sm8750Policy : public IOService {
   uint32_t fWakeMask = 0;
   // Counters.
   uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
+  uint32_t fDisplaySleepSeq = 0;
   Inputs fLast;
   bool fHaveLast = false;
   View fLastView;
@@ -301,9 +331,10 @@ bool Sm8750Policy::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   fLock = IOLockAlloc();
+  fEngineLock = IOLockAlloc();
   fDisplayLock = IOLockAlloc();
   gStatusLock = IOLockAlloc();
-  if (!fLock || !fDisplayLock || !gStatusLock) {
+  if (!fLock || !fEngineLock || !fDisplayLock || !gStatusLock) {
     note("FAILED: no lock");
     return false;
   }
@@ -363,9 +394,15 @@ bool Sm8750Policy::start(IOService *provider)
   fillOid(gOidLpm, "sm8750_policy_lpm", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLpm, "I",
           "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by erhai-thermald");
   fillOid(gOidLidArm,"sm8750_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
+  fillOid(gOidSleepDefer, "sm8750_policy_sleep_defer", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlSleepDefer, "I",
+          "Sm8750Policy: power-key pre-lock sleep defer watchdog in ms (0=off)");
+  fillOid(gOidSleepAck, "sm8750_policy_sleep_ack", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlSleepAck, "I",
+          "Sm8750Policy: ack deferred power-key sleep sequence");
   sysctl_register_oid(&gOidLidArm);
   sysctl_register_oid(&gOidStatus);
   sysctl_register_oid(&gOidLpm);
+  sysctl_register_oid(&gOidSleepDefer);
+  sysctl_register_oid(&gOidSleepAck);
   setProperty("sm8750-policy", gArgs.level, 32);
   // The services watched: their appearance (now or later) is an event; ErhaiKeyboard, the power source and NativeGopDisplay are also
   // listened to (each change of theirs a message: no polling).
@@ -528,6 +565,7 @@ Inputs Sm8750Policy::gather(bool readProfiles)
   in.displayEvents = displayEvents(marked, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE));
   in.sleepOn = fSleepOn;
   in.wakeMask = fWakeMask;
+  in.sleepDeferMs = __atomic_load_n(&gSleepDeferMs, __ATOMIC_ACQUIRE);
   if (!readProfiles) return in;
   in.lpm = __atomic_load_n(&gLpm, __ATOMIC_ACQUIRE) != 0;
   // Sm8750Gpu's slots (published before its service is: a service found has the property, or never will).
@@ -571,6 +609,43 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
   return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
 }
 
+static bool usbHostOrDpDockActive()
+{
+  // AppleUSBXHCI (Sm8750XhciHost) does not implement SM8750 DWC3 s2idle suspend/resume:
+  // sending kIOPMSleepNow while a USB host / DP dock is active hangs setPowerState(0) until the 32 s WDT resets.
+  // Downgrade to display-only sleep (screen already locked by elden-powerkey-sleep) while docked;
+  // unplugging restores full s2idle state=3 deep sleep automatically.
+  bool active = false;
+  if (OSDictionary *m = IOService::serviceMatching("Sm8750UsbHost")) {
+    if (IOService *s = IOService::copyMatchingService(m)) {
+      if (OSObject *o = s->copyProperty("sm8750-usbhost-role")) {
+        if (OSString *str = OSDynamicCast(OSString, o)) {
+          if (str->isEqualTo("host")) active = true;
+        }
+        o->release();
+      }
+      s->release();
+    }
+    m->release();
+  }
+  if (!active) {
+    if (OSDictionary *m = IOService::serviceMatching("Sm8750Dp")) {
+      if (IOService *s = IOService::copyMatchingService(m)) {
+        OSObject *h = s->copyProperty("HPD");
+        OSObject *a = s->copyProperty("AltMode");
+        if (OSDynamicCast(OSBoolean, h) == kOSBooleanTrue && OSDynamicCast(OSBoolean, a) == kOSBooleanTrue) {
+          active = true;
+        }
+        OSSafeReleaseNULL(h);
+        OSSafeReleaseNULL(a);
+        s->release();
+      }
+      m->release();
+    }
+  }
+  return active;
+}
+
 void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
 {
   IOPMrootDomain *root = getPMRootDomain();
@@ -579,6 +654,18 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
     const sm8750policy::Action &x = a.a[i];
     switch (x.kind) {
       case Kind::root:
+        if (x.value == kIOPMSleepNow && usbHostOrDpDockActive()) {
+          if (IOService *wrangler = fConfig.act ? copyByClass("IODisplayWrangler") : nullptr) {
+            if (OSDictionary *dict = OSDictionary::withCapacity(1)) {
+              dict->setObject("IORequestIdle", kOSBooleanTrue);
+              (void)wrangler->setProperties(dict);
+              dict->release();
+            }
+            wrangler->release();
+          }
+          note("root domain: downgraded kIOPMSleepNow to display-only sleep (USB host / DP dock active; %s)", x.why);
+          break;
+        }
         __atomic_add_fetch(&fRootSent, 1u, __ATOMIC_RELAXED);
         if (fConfig.act && root) root->receivePowerNotification(x.value);
         note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
@@ -588,6 +675,32 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
         if (fConfig.act && root) root->requestUserActive(this, x.why);
         note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
         break;
+      case Kind::displaySleep: {
+        IOService *wrangler = fConfig.act ? copyByClass("IODisplayWrangler") : nullptr;
+        IOReturn dr = kIOReturnNotFound;
+        if (wrangler) {
+          if (OSDictionary *dict = OSDictionary::withCapacity(1)) {
+            dict->setObject("IORequestIdle", kOSBooleanTrue);
+            dr = wrangler->setProperties(dict);
+            dict->release();
+          }
+          wrangler->release();
+        }
+        const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
+        setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
+        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
+        note("display sleep seq=%u (%s): wrangler r=0x%x", seq, x.why, unsigned(dr));
+        break;
+      }
+      case Kind::deferSleep: {
+        const uint32_t seq = x.value;
+        setProperty("sm8750-policy-power-sleep-pending", uint64_t(seq), 32);
+        setProperty("sm8750-policy-power-sleep-seq", uint64_t(seq), 32);
+        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-power-sleep-seq"));
+        note("power sleep defer seq=%u (%s)", seq, x.why);
+        if (!fromThread) kick(kPowerKey);
+        break;
+      }
       case Kind::thermalProfile: {
         ++fProfileCalls;
         const Result r = fConfig.act ? call("Sm8750Thermal", "sm8750-thermal-profile", x.value) : Result::taken;
@@ -718,7 +831,26 @@ void Sm8750Policy::run()
         note("Sm8750Gpu publishes no sm8750-gpu-ceiling-clients (one shared slot): Power Saver's ceiling is never written over "
              "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
     }
+    Actions ackOut;
+    const char *ackWhy = "";
+    bool ackFired = false;
+    bool clearPendingProp = false;
+    const uint32_t ackSeq = __atomic_exchange_n(&gSleepAckSeq, 0u, __ATOMIC_ACQ_REL);
+    IOLockLock(fEngineLock);
+    const uint32_t hadPendingBefore = fEngine.deferPendingSeq();
+    if (ackSeq != 0) {
+      ackFired = fEngine.ackDeferredSleep(ackSeq, ackOut, &ackWhy);
+    }
     const Actions a = fEngine.step(in, now);
+    if (hadPendingBefore != 0 && fEngine.deferPendingSeq() == 0) clearPendingProp = true;
+    IOLockUnlock(fEngineLock);
+    if (clearPendingProp) {
+      setProperty("sm8750-policy-power-sleep-pending", uint64_t(0), 32);
+    }
+    if (ackFired) {
+      note("power sleep ack seq=%u: %s", ackSeq, ackWhy);
+      perform(ackOut, in, true);
+    }
     perform(a, in, true);
     // gpio95 rising since the last turn: a display wake if the rules allow it.
     const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
@@ -749,7 +881,9 @@ void Sm8750Policy::run()
     describe(in, v);
     fLast = in;
     fHaveLast = true;
-    tick = fEngine.tickMs(in);
+    IOLockLock(fEngineLock);
+    tick = fEngine.tickMs(in, now);
+    IOLockUnlock(fEngineLock);
     if (fEngine.tickWhy(in) == Engine::Tick::displayPoll && !fConfig.displayTick && !fDisplayPollLogged) {
       fDisplayPollLogged = true;   // once a boot
       note("keyboard wake: NativeGopDisplay sends no display-power messages (%s): its sm8750-display-power is read every %u ms while "
@@ -769,7 +903,16 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
     Actions out;
     const char *why = "";
     const uint32_t held = uint32_t(uintptr_t(param1));
-    const Key k = fEngine.powerKey(in, held, out, &why);
+    IOLockLock(fEngineLock);
+    const uint32_t pendingBefore = fEngine.deferPendingSeq();
+    const Key k = fEngine.powerKey(in, held, out, &why, nowMs());
+    const uint32_t pendingAfter = fEngine.deferPendingSeq();
+    IOLockUnlock(fEngineLock);
+    if (pendingBefore != 0 && pendingAfter == 0) {
+      setProperty("sm8750-policy-power-sleep-pending", uint64_t(0), 32);
+      messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-power-sleep-pending"));
+      kick(kPowerKey);
+    }
     const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
     if (logged(n))
       note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,

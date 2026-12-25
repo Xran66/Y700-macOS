@@ -306,7 +306,11 @@ void Sm8750AudioDevice::free() {
 void Sm8750AudioDevice::publish(IORegistryEntry *e) {
     e->setProperty("device UID", uid);
     e->setProperty("device name", uid);
+#if defined(ERHAI_BOARD_ELDEN) && ERHAI_BOARD_ELDEN
+    e->setProperty("device manufacturer", "Lenovo");
+#else
     e->setProperty("device manufacturer", "OnePlus");
+#endif
     e->setProperty("model UID", uid);
     setNumber(e, "transport type", TransportBuiltIn);
     setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual

@@ -197,12 +197,12 @@ def compile_graphics(root):
 
 def backlight():
     panel = DRIVERS / 'board/erhai/backlight'
-    run(sys.executable, panel / 'generate.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiBacklightBoard.h')
+    run(sys.executable, panel / 'generate.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml", INCLUDE / 'ErhaiBacklightBoard.h')
     compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE],
                    descriptor=panel / 'ErhaiBacklight.json')
     display = DRIVERS / 'soc/display'
     adapter = display / 'dpu'
-    run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiDpuBoard.h')
+    run(sys.executable, adapter / 'board-header.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml", INCLUDE / 'ErhaiDpuBoard.h')
     dpu = display / 'Sm8750Dpu'
     compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
                    [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
@@ -225,7 +225,7 @@ def storage_driver(persistent=False):
 
 
 def usb_host():
-    board = PROJECT / 'boards/erhai/board.toml'
+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
     host = DRIVERS / 'soc/usb/host'
     power = DRIVERS / 'soc/power'
     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
@@ -314,14 +314,15 @@ def bluetooth_driver():
     includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
     sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
                DRIVERS / 'common/fat/FatVolume.c']
-    compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+    bt_defs = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'] + (['ELDEN_BT_WCN7861=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else [])
+    compile_driver('Sm8750Bluetooth', sources, includes, bt_defs,
                    descriptor=bt / 'Sm8750Bluetooth.json')
 
 
 def video_driver():
     video = DRIVERS / 'soc/video'
     stage_common_headers()
-    run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
+    run(sys.executable, video / 'video-pin.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml",
         PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
     sources = [video / name for name in ('Sm8750Video.cpp',
                'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
@@ -335,7 +336,8 @@ def sensors_driver():
     sdk_headers()
     folder = DRIVERS / 'soc/sensors'
     sensors, auto = folder / 'Sm8750Sensors', folder / 'Sm8750Rotate'
-    run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiSensorsBoard.h')
+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
+    run(sys.executable, folder / 'board-header.py', board, INCLUDE / 'ErhaiSensorsBoard.h')
     sources = [sensors / 'Sm8750Sensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c',
                DRIVERS / 'common/fat/FatVolume.c']
     compile_driver('Sm8750Sensors', sources, [sensors, auto, INCLUDE],
@@ -346,7 +348,8 @@ def touch_driver():
     common = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1']
     touch = DRIVERS / 'board/erhai/touch'
     stage_common_headers()
-    run(sys.executable, touch / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'TouchBoard.h')
+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
+    run(sys.executable, touch / 'board-header.py', board, INCLUDE / 'TouchBoard.h')
     compile_driver('ErhaiTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'ErhaiTouch.json')
 
 
@@ -357,7 +360,8 @@ def extra_driver(name):
     root = Path('/build/camera')
     root.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(OUTPUT / 'Sm8750Camera', ignore_errors=True)
-    run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
+    if os.environ.get('ERHAI_BOARD') != 'elden':
+        run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
     run(sys.executable, DRIVERS / 'soc/camera/build-kext.py',
         WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
         DRIVERS / 'soc/power', DRIVERS / 'common/kext/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
@@ -370,7 +374,8 @@ def extra_driver(name):
 def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
     stage_common_headers()
-    run(sys.executable, thermal / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiThermalConnectors.h')
+    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
+    run(sys.executable, thermal / 'board-header.py', board, INCLUDE / 'ErhaiThermalConnectors.h')
     compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE], descriptor=thermal / 'Sm8750Thermal.json')
 
 

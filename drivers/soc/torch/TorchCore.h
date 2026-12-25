@@ -586,9 +586,9 @@ class Torch {
   {
     if (lit_ && deadlineMs_ != UINT64_MAX) {
       const uint64_t left = deadlineMs_ > nowMs ? (deadlineMs_ - nowMs + 999) / 1000 : 0;
-      snprintf(out, size, "on %u mA (4 x %u mA, itarget %u), off in %llu s", ma_, ma_ / 4, itarget_, (unsigned long long)left);
+      snprintf(out, size, "on %u mA (%u x %u mA, itarget %u), off in %llu s", ma_, kSm8750Channels, ma_ / kSm8750Channels, itarget_, (unsigned long long)left);
     } else if (lit_) {
-      snprintf(out, size, "on %u mA (4 x %u mA, itarget %u)", ma_, ma_ / 4, itarget_);
+      snprintf(out, size, "on %u mA (%u x %u mA, itarget %u)", ma_, kSm8750Channels, ma_ / kSm8750Channels, itarget_);
     } else if (needsOff()) {
       snprintf(out, size, "off unconfirmed (%s)", reasonName(lastReason_));
     } else if (lastReason_ == Reason::none) {

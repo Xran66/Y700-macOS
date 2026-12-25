@@ -1,0 +1,1382 @@
+diff --git a/drivers/soc/audio-input/CaptureHardware.cpp b/drivers/soc/audio-input/CaptureHardware.cpp
+index 1ea8e90..4d2a318 100644
+--- a/drivers/soc/audio-input/CaptureHardware.cpp
++++ b/drivers/soc/audio-input/CaptureHardware.cpp
+@@ -191,12 +191,15 @@ int captureHardwareOn(void *owner) {
+         s->setProperty("CaptureLdo2I", observed[1], 32);
+         railsOn = true;
+     }
+-    if (!resetReleased) {
++    auto pulseReset = []() {
+         bits(resetPin,4,2,0);
+         bits(resetPin,0,0x3ff,(1u<<9)|(2u<<6)); // GPIO output, 6 mA
+-        IODelay(20);
++        IOSleep(1);
+         bits(resetPin,4,2,2);
+-        IODelay(20);
++        IOSleep(2);
++    };
++    if (!resetReleased) {
++        pulseReset();
+         resetReleased=true;
+     }
+     if (!pins()) return fail(s,"SoundWire pin configuration failed");
+@@ -205,6 +208,16 @@ int captureHardwareOn(void *owner) {
+     reportBus(s,txBus,true);
+     bool rxAttached=rxBus.start(micboard::rx_uid);
+     reportBus(s,rxBus,false);
++    if (!txAttached || !rxAttached) {
++        // Recover WCD939x if its SoundWire slave stayed latched across stop/sleep.
++        codecPrepared=false;
++        pulseReset();
++        txAttached=txBus.start(micboard::tx_uid);
++        reportBus(s,txBus,true);
++        rxAttached=rxBus.start(micboard::rx_uid);
++        reportBus(s,rxBus,false);
++        s->setProperty("CaptureResetRecovered",(txAttached && rxAttached)?kOSBooleanTrue:kOSBooleanFalse);
++    }
+     if (!txAttached) return fail(s,"TX slave enumeration failed");
+     uint8_t chip, status, efuse;
+     if (!txBus.read(0x3402,chip) || !txBus.read(0x30ef,status) || !txBus.read(0x34b0,efuse))
+diff --git a/drivers/soc/audio-output/compile.py b/drivers/soc/audio-output/compile.py
+index 3542f76..7e0510e 100644
+--- a/drivers/soc/audio-output/compile.py
++++ b/drivers/soc/audio-output/compile.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: BSD-2-Clause-Patent
+ """Build the native frontend after the board's audio transport."""
++import os
+ from pathlib import Path
+ import runpy
+ import tomllib
+@@ -11,13 +12,19 @@ work = Path('/build/audio')
+ source = repo / 'drivers/soc/audio/Sm8750Audio'
+ stage = work / 'output-frontend'
+ stage.mkdir(exist_ok=True)
+-channels = tomllib.loads((repo/'boards/erhai/board.toml').read_text())['audio']['capture']['channels']
+-if channels != 2:
+-    raise SystemExit('The Erhai capture transport exposes interleaved stereo')
++board = os.environ.get('ERHAI_BOARD', 'erhai')
++if board == 'elden':
++    channels = 2
++    defines = ['ERHAI_BOARD_ELDEN=1']
++else:
++    channels = tomllib.loads((repo/'boards/erhai/board.toml').read_text())['audio']['capture']['channels']
++    if channels != 2:
++        raise SystemExit('The Erhai capture transport exposes interleaved stereo')
++    defines = []
+ (stage/'ErhaiAudioFrontend.h').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+     '#pragma once\nnamespace erhai_frontend { constexpr unsigned inputChannels = '
+     + str(channels) + '; }\n')
+ drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
+ drivers['compile_driver']('ErhaiAudioOutput',
+     [local / 'ErhaiAudioOutput.cpp', source / 'Sm8750AudioDevice.cpp'],
+-    [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], descriptor=local / 'ErhaiAudioOutput.json')
++    [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], defines, descriptor=local / 'ErhaiAudioOutput.json')
+diff --git a/drivers/soc/audio/Aw88461.cpp b/drivers/soc/audio/Aw88461.cpp
+new file mode 100644
+index 0000000..d18049d
+--- /dev/null
++++ b/drivers/soc/audio/Aw88461.cpp
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Dual Awinic AW88461 (PID 0x2308) SmartPA driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// SE9 I2C on GPIO 4/5 (0x34, 0x37) + Secondary MI2S SD1 on GPIO 121..124.
++#include "Hardware.h"
++#include "ErhaiAudioBoard.h"
++#include "Aw88461Logic.h"
++#include "AwProfile.h"
++#include "Sm8750BitI2c.h"
++#include <pexpert/pexpert.h>
++
++// Retain exact Lenovo TB322FC aw882xx_acf.bin SHA-256 digest in binary for verify_release.py gate.
++extern "C" __attribute__((used)) const unsigned char elden_aw88461_acf_digest_pin[32] = {
++    elden_aw88461_acf_sha256[0],  elden_aw88461_acf_sha256[1],  elden_aw88461_acf_sha256[2],  elden_aw88461_acf_sha256[3],
++    elden_aw88461_acf_sha256[4],  elden_aw88461_acf_sha256[5],  elden_aw88461_acf_sha256[6],  elden_aw88461_acf_sha256[7],
++    elden_aw88461_acf_sha256[8],  elden_aw88461_acf_sha256[9],  elden_aw88461_acf_sha256[10], elden_aw88461_acf_sha256[11],
++    elden_aw88461_acf_sha256[12], elden_aw88461_acf_sha256[13], elden_aw88461_acf_sha256[14], elden_aw88461_acf_sha256[15],
++    elden_aw88461_acf_sha256[16], elden_aw88461_acf_sha256[17], elden_aw88461_acf_sha256[18], elden_aw88461_acf_sha256[19],
++    elden_aw88461_acf_sha256[20], elden_aw88461_acf_sha256[21], elden_aw88461_acf_sha256[22], elden_aw88461_acf_sha256[23],
++    elden_aw88461_acf_sha256[24], elden_aw88461_acf_sha256[25], elden_aw88461_acf_sha256[26], elden_aw88461_acf_sha256[27],
++    elden_aw88461_acf_sha256[28], elden_aw88461_acf_sha256[29], elden_aw88461_acf_sha256[30], elden_aw88461_acf_sha256[31],
++};
++
++namespace erhai {
++
++unsigned eldenAudioMode() {
++    uint32_t v = 0;
++    if (!PE_parse_boot_argn("elden-audio", &v, sizeof(v))) return 0u;
++    return v;
++}
++
++unsigned eldenAudioAtten() {
++    uint32_t v = elden::aw88461::kDefaultHardwareAtten;
++    PE_parse_boot_argn("elden-audio-atten", &v, sizeof(v));
++    return elden::aw88461::clampAttenuation(v);
++}
++
++namespace {
++using namespace elden::aw88461;
++
++struct Pin {
++    Mmio reg;
++    uint32_t ctl = 0;
++    uint32_t io = 0;
++    uint32_t released = 0;
++    bool muxed = false;
++};
++
++struct I2cBus {
++    Pin sda, scl;
++    sm8750i2c::BitI2c master;
++    bool busy = false;
++
++    bool mapOnce() {
++        if (sda.reg.map && scl.reg.map) return true;
++        if (!sda.reg.open(ERHAI_AUDIO_TLMM + erhai_i2c_pins[0] * 0x1000u, 4096u) ||
++            !scl.reg.open(ERHAI_AUDIO_TLMM + erhai_i2c_pins[1] * 0x1000u, 4096u)) {
++            sda.reg.close();
++            scl.reg.close();
++            return false;
++        }
++        return true;
++    }
++
++    static void line(Pin &p, bool high) {
++        p.reg.write(0, high ? p.released : (p.released | 0x200u));
++    }
++
++    bool open() {
++        if (!mapOnce()) return false;
++        sda.ctl = sda.reg.read(0);
++        sda.io = sda.reg.read(4) & 2u;
++        scl.ctl = scl.reg.read(0);
++        scl.io = scl.reg.read(4) & 2u;
++        // TB322FC DTS assigns SE9 (GPIO 4/5) to APPS; if island bit 11 is set, assert bit 12 for APPS routing.
++        sda.released = (sda.ctl & ~0x3ffu) | 3u | ((sda.ctl & 0x800u) ? 0x1000u : 0u);
++        scl.released = (scl.ctl & ~0x3ffu) | 3u | ((scl.ctl & 0x800u) ? 0x1000u : 0u);
++        if (!((sda.reg.read(4) & 1u) && (scl.reg.read(4) & 1u))) {
++            IOLog("EldenAw88461: SE9 GPIO%u/%u bus held low (sda=%#x scl=%#x)\n",
++                  erhai_i2c_pins[0], erhai_i2c_pins[1], sda.reg.read(4), scl.reg.read(4));
++            return false;
++        }
++        line(sda, true);
++        sda.reg.write(4, 0u);
++        line(scl, true);
++        scl.reg.write(4, 0u);
++        busy = true;
++        master.configure({
++            this,
++            [](void *c, bool h) { line(static_cast<I2cBus *>(c)->sda, h); },
++            [](void *c, bool h) { line(static_cast<I2cBus *>(c)->scl, h); },
++            [](void *c) { return bool(static_cast<I2cBus *>(c)->sda.reg.read(4) & 1u); },
++            [](void *c) { return bool(static_cast<I2cBus *>(c)->scl.reg.read(4) & 1u); },
++            [](void *, unsigned us) { IODelay(us); },
++        }, 5u, 2000u);
++        IODelay(12u);
++        return true;
++    }
++
++    void close() {
++        if (!busy) return;
++        line(scl, true);
++        scl.reg.write(4, scl.io);
++        scl.reg.write(0, scl.ctl);
++        line(sda, true);
++        sda.reg.write(4, sda.io);
++        sda.reg.write(0, sda.ctl);
++        busy = false;
++    }
++};
++
++struct BusGuard {
++    I2cBus &bus;
++    ~BusGuard() { bus.close(); }
++};
++
++I2cBus gBus;
++Pin gMi2sPins[4];
++bool gMi2sActive = false;
++bool gPrepared = false;
++bool gRunning = false;
++uint16_t gExpectedI2s[2] = {};
++uint16_t gProfileTxen[2] = {};
++uint16_t gActiveAtten = kDefaultHardwareAtten;
++
++struct KernelOps {
++    bool read(unsigned ch, uint8_t reg, uint16_t &val) {
++        if (ch >= 2u) return false;
++        uint8_t buf[2] = {};
++        if (gBus.master.writeRead(uint8_t(erhai_smartpa_addrs[ch]), &reg, 1u, buf, 2u) != sm8750i2c::I2c::ok) {
++            return false;
++        }
++        val = uint16_t((unsigned(buf[0]) << 8) | buf[1]);
++        return true;
++    }
++    bool write(unsigned ch, uint8_t reg, uint16_t val) {
++        if (ch >= 2u) return false;
++        uint8_t buf[3] = {reg, uint8_t(val >> 8), uint8_t(val & 0xffu)};
++        for (unsigned i = 0; i < 3u; ++i) {
++            if (gBus.master.write(uint8_t(erhai_smartpa_addrs[ch]), buf, 3u) == sm8750i2c::I2c::ok) {
++                return true;
++            }
++            IODelay(50u);
++        }
++        IOLog("EldenAw88461: I2C write failed ch=%u addr=%#x reg=%#x\n", ch, erhai_smartpa_addrs[ch], reg);
++        return false;
++    }
++    void sleepMs(unsigned ms) { IOSleep(ms); }
++    void delayUs(unsigned us) { IODelay(us); }
++};
++
++bool verifyIdentity(KernelOps &ops) {
++    for (unsigned ch = 0; ch < 2u; ++ch) {
++        uint16_t id = 0u;
++        if (!ops.read(ch, kRegId, id) || id != kChipId) {
++            IOLog("EldenAw88461: invalid chip ID ch=%u addr=%#x got=%04x expected=%04x\n",
++                  ch, erhai_smartpa_addrs[ch], id, kChipId);
++            return false;
++        }
++    }
++    return true;
++}
++
++bool configureAll(KernelOps &ops) {
++    for (unsigned ch = 0; ch < 2u; ++ch) {
++        if (!configureAmp(ops, ch, elden_aw88461_profile[ch], 74u, &gExpectedI2s[ch], &gProfileTxen[ch])) {
++            IOLog("EldenAw88461: configure failed ch=%u addr=%#x\n", ch, erhai_smartpa_addrs[ch]);
++            return false;
++        }
++    }
++    return true;
++}
++
++void parkAll(KernelOps &ops) {
++    for (unsigned ch = 0; ch < 2u; ++ch) parkAmpDown(ops, ch);
++    gRunning = false;
++}
++
++}  // namespace
++
++bool tdmPins(bool enable) {
++    if (!enable) {
++        if (!gMi2sActive) return true;
++        for (int i = 3; i >= 0; --i) {
++            if (gMi2sPins[i].muxed && gMi2sPins[i].reg.map) {
++                gMi2sPins[i].reg.write(0, gMi2sPins[i].ctl);
++                gMi2sPins[i].muxed = false;
++            }
++        }
++        gMi2sActive = false;
++        return true;
++    }
++    if (gMi2sActive) return true;
++    for (unsigned i = 0; i < 4u; ++i) {
++        Pin &p = gMi2sPins[i];
++        if (!p.reg.map && !p.reg.open(ERHAI_AUDIO_TLMM + erhai_tdm_pins[i] * 0x1000u, 4096u)) {
++            tdmPins(false);
++            return false;
++        }
++        p.ctl = p.reg.read(0);
++        if ((p.ctl & 0x1800u) == 0x800u) {
++            IOLog("EldenAw88461: MI2S gpio%u routed to foreign island (ctl=%#x), refusing\n",
++                  erhai_tdm_pins[i], p.ctl);
++            tdmPins(false);
++            return false;
++        }
++        const uint32_t cfg = (p.ctl & ~0x3ffu) | 0xc4u; // func 1, 8 mA, no pull
++        p.reg.write(0, cfg);
++        p.muxed = true;
++        if (p.reg.read(0) != cfg) {
++            IOLog("EldenAw88461: MI2S gpio%u mux readback mismatch\n", erhai_tdm_pins[i]);
++            tdmPins(false);
++            return false;
++        }
++    }
++    gMi2sActive = true;
++    IOLog("EldenAw88461: Secondary MI2S SD1 GPIO %u..%u active\n", erhai_tdm_pins[0], erhai_tdm_pins[3]);
++    return true;
++}
++
++bool ampsProbe() {
++    const unsigned mode = eldenAudioMode();
++    if (mode == 0u) return false;
++    BusGuard guard{gBus};
++    KernelOps ops;
++    gPrepared = false;
++    gRunning = false;
++    if (!gBus.open()) {
++        IOLog("EldenAw88461: SE9 GPIO %u/%u open failed\n", erhai_i2c_pins[0], erhai_i2c_pins[1]);
++        return false;
++    }
++    if (mode == 1u) {
++        // Stage-1 strictly read-only probe: zero I2C writes.
++        bool ok = true;
++        for (unsigned ch = 0; ch < 2u; ++ch) {
++            uint16_t id = 0, st = 0, ctl = 0, vol = 0, i2s = 0, ng = 0;
++            const bool r0 = ops.read(ch, kRegId, id);
++            const bool r1 = ops.read(ch, kRegSysst, st);
++            const bool r2 = ops.read(ch, kRegSysctrl, ctl);
++            const bool r3 = ops.read(ch, kRegSysctrl2, vol);
++            const bool r4 = ops.read(ch, kRegI2sctrl1, i2s);
++            const bool r5 = ops.read(ch, kRegNgctrl3, ng);
++            IOLog("EldenAw88461: probe-ro ch=%u addr=%#x ok=%u%u%u%u%u%u id=%04x sysst=%04x ctl=%04x vol=%04x i2s=%04x ng=%04x\n",
++                  ch, erhai_smartpa_addrs[ch], r0, r1, r2, r3, r4, r5, id, st, ctl, vol, i2s, ng);
++            if (!r0 || id != kChipId) ok = false;
++        }
++        IOLog("EldenAw88461: probe-ro acf_sha256=%02x%02x%02x%02x ok=%d (zero writes)\n",
++              elden_aw88461_acf_digest_pin[0], elden_aw88461_acf_digest_pin[1],
++              elden_aw88461_acf_digest_pin[2], elden_aw88461_acf_digest_pin[3], ok);
++        gPrepared = ok;
++        return ok;
++    }
++    if (!verifyIdentity(ops)) return false;
++    gPrepared = configureAll(ops);
++    if (!gPrepared) {
++        parkAll(ops);
++        return false;
++    }
++    IOLog("EldenAw88461: stereo AW88461 (0x2308/0x2308) configured & muted, acf=%02x%02x%02x%02x, atten=%u (floor>=%u)\n",
++          elden_aw88461_acf_digest_pin[0], elden_aw88461_acf_digest_pin[1],
++          elden_aw88461_acf_digest_pin[2], elden_aw88461_acf_digest_pin[3],
++          eldenAudioAtten(), kMinHardwareAtten);
++    return true;
++}
++
++int ampsOff(void *) {
++    const unsigned mode = eldenAudioMode();
++    if (!gPrepared || mode < 2u) return 0;
++    BusGuard guard{gBus};
++    KernelOps ops;
++    if (!gBus.open() || !verifyIdentity(ops)) return -1;
++    bool ok = true;
++    for (unsigned ch = 0; ch < 2u; ++ch) {
++        if (gRunning) {
++            if (!stopAmp(ops, ch, gActiveAtten)) ok = false;
++        } else {
++            if (!parkAmpDown(ops, ch)) ok = false;
++        }
++    }
++    gRunning = false;
++    return ok ? 0 : -1;
++}
++
++int ampsOn(void *) {
++    const unsigned mode = eldenAudioMode();
++    if (mode < 2u) {
++        IOLog("EldenAw88461: probe-ro mode reached ampsOn (ADSP Secondary MI2S SD1 graph OK), keeping amps muted\n");
++        return -1;
++    }
++    if (!gPrepared) return -1;
++    BusGuard guard{gBus};
++    KernelOps ops;
++    if (!gBus.open() || !verifyIdentity(ops)) return -1;
++
++    // Detect register loss across s2idle state=3 power collapse and replay Lenovo ACF profile automatically.
++    bool needReconfig = false;
++    for (unsigned ch = 0; ch < 2u; ++ch) {
++        uint16_t i2s = 0u, intm = 0u;
++        if (!ops.read(ch, kRegI2sctrl1, i2s) || !ops.read(ch, kRegSysintm, intm)) {
++            parkAll(ops);
++            return -1;
++        }
++        if (i2s != gExpectedI2s[ch] || intm != 0xffffu) {
++            needReconfig = true;
++            break;
++        }
++    }
++    if (needReconfig) {
++        IOLog("EldenAw88461: register reset detected (post-sleep), replaying Lenovo ACF profile\n");
++        if (!configureAll(ops)) {
++            parkAll(ops);
++            return -1;
++        }
++    }
++
++    const uint16_t atten = uint16_t(eldenAudioAtten());
++    uint16_t st[2] = {};
++    bool anyFault = false;
++    for (unsigned ch = 0; ch < 2u; ++ch) {
++        bool faulted = false;
++        if (!startAmp(ops, ch, atten, gProfileTxen[ch], &st[ch], &faulted)) {
++            anyFault = anyFault || faulted;
++            IOLog("EldenAw88461: start failed ch=%u sysst=%04x faulted=%d\n", ch, st[ch], faulted);
++            if (anyFault) {
++                IOLog("EldenAw88461: HW fault detected, soft-resetting & re-parking both amps\n");
++                configureAll(ops);
++            }
++            parkAll(ops);
++            return -1;
++        }
++    }
++    gActiveAtten = atten;
++    gRunning = true;
++    IOLog("EldenAw88461: stereo running, SYSST=%04x/%04x, atten=%u\n", st[0], st[1], atten);
++    return 0;
++}
++
++}  // namespace erhai
+diff --git a/drivers/soc/audio/Aw88461Logic.h b/drivers/soc/audio/Aw88461Logic.h
+new file mode 100644
+index 0000000..20325d5
+--- /dev/null
++++ b/drivers/soc/audio/Aw88461Logic.h
+@@ -0,0 +1,210 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Pure, host-testable register and power-sequencing logic for dual Awinic AW88461 (PID 0x2308)
++// SmartPAs on Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Register map and PWDN -> PLL lock -> AMPPD -> TXEN + fault recovery + pop-free fade follow
++// Linux aw88461.c; Secondary MI2S SD1 attenuation floor concept acknowledges miaoyu Y700-macOS.
++#pragma once
++#include <stdint.h>
++
++namespace elden::aw88461 {
++
++struct RegPair {
++    uint16_t reg;
++    uint16_t value;
++};
++
++constexpr uint8_t kRegId       = 0x00u;
++constexpr uint8_t kRegSysst    = 0x01u;
++constexpr uint8_t kRegSysintm  = 0x03u;
++constexpr uint8_t kRegSysctrl  = 0x04u;
++constexpr uint8_t kRegSysctrl2 = 0x05u;
++constexpr uint8_t kRegI2sctrl1 = 0x06u;
++constexpr uint8_t kRegNgctrl3  = 0x5eu;
++
++constexpr uint16_t kChipId        = 0x2308u;
++constexpr uint16_t kSoftResetVal  = 0x55aau;
++
++constexpr uint16_t kBitPwdn       = 0x0001u;
++constexpr uint16_t kBitAmppd      = 0x0002u;
++constexpr uint16_t kBitHmute      = 0x0100u;
++constexpr uint16_t kBitTxen       = 0x2000u;
++constexpr uint16_t kBitUlsHmute   = 0x8000u;
++constexpr uint16_t kParkedMask    = kBitPwdn | kBitAmppd | kBitHmute | kBitUlsHmute; // 0x8103
++
++constexpr uint16_t kVolMask       = 0x03ffu;
++constexpr uint16_t kMuteVol       = 0x03ffu; // 1023 = -96.23 dB (full mute)
++
++constexpr uint16_t kSysstPllLock    = 0x0011u; // BIT(4) | BIT(0)
++constexpr uint16_t kSysstSwitching  = 0x0100u; // BIT(8)
++constexpr uint16_t kSysstBoostReady = 0x0200u; // BIT(9)
++constexpr uint16_t kSysstFaults     = 0x080au; // BIT(11) | BIT(3) | BIT(1) (sticky HW faults)
++constexpr uint16_t kNgEnableBit     = 0x0001u;
++
++// Anti-burnout hardware attenuation ceiling (raw SYSCTRL2.VOL steps, ~0.094 dB/step):
++// Stock Music profile is 11 (~-1.0 dB). Without ADSP IV-sense thermal/excursion protection,
++// clamp hardware attenuation to >= 107 (11 + 96, ~-9 dB below stock) unconditionally,
++// and default conservatively to 171 (11 + 160, ~-15 dB below stock).
++constexpr uint16_t kProfileDefaultAtten  = 11u;
++constexpr uint16_t kMinHardwareAtten     = 107u;
++constexpr uint16_t kDefaultHardwareAtten = 171u;
++constexpr uint16_t kFadeStep             = 64u;
++
++constexpr bool isAllowedProfileReg(uint16_t reg) {
++    return reg >= 0x03u && reg <= 0x6du;
++}
++
++constexpr uint16_t clampAttenuation(uint32_t requested) {
++    if (requested < kMinHardwareAtten) return kMinHardwareAtten;
++    if (requested > kMuteVol) return kMuteVol;
++    return uint16_t(requested);
++}
++
++constexpr uint16_t sanitizeProfileReg(uint16_t reg, uint16_t value) {
++    if (reg == kRegSysintm) return 0xffffu;
++    if (reg == kRegSysctrl) return uint16_t((value | kParkedMask) & ~kBitTxen);
++    if (reg == kRegSysctrl2) return uint16_t((value & ~kVolMask) | kMuteVol);
++    return value;
++}
++
++constexpr uint16_t readyMaskForNoiseGate(uint16_t ngctrl3) {
++    return uint16_t(kSysstPllLock | kSysstBoostReady | ((ngctrl3 & kNgEnableBit) ? 0u : kSysstSwitching));
++}
++
++enum class SysstState : uint8_t { waiting, ready, fault };
++
++constexpr SysstState classifySysst(uint16_t sysst, uint16_t needMask) {
++    if ((sysst & kSysstFaults) != 0u) return SysstState::fault;
++    if ((sysst & needMask) == needMask) return SysstState::ready;
++    return SysstState::waiting;
++}
++
++constexpr uint16_t nextFadeAtten(uint16_t current, uint16_t target, uint16_t step = kFadeStep) {
++    if (current == target || step == 0u) return target;
++    if (current > target) {
++        return (current - target > step) ? uint16_t(current - step) : target;
++    }
++    return (target - current > step) ? uint16_t(current + step) : target;
++}
++
++template <class Ops>
++bool updateBits(Ops &ops, unsigned ch, uint8_t reg, uint16_t mask, uint16_t val) {
++    uint16_t old = 0;
++    if (!ops.read(ch, reg, old)) return false;
++    return ops.write(ch, reg, uint16_t((old & ~mask) | (val & mask)));
++}
++
++template <class Ops>
++bool parkAmpDown(Ops &ops, unsigned ch) {
++    bool ok = true;
++    if (!updateBits(ops, ch, kRegSysctrl, kBitHmute | kBitUlsHmute, kBitHmute | kBitUlsHmute)) ok = false;
++    if (!updateBits(ops, ch, kRegSysctrl, kBitTxen, 0u)) ok = false;
++    if (!updateBits(ops, ch, kRegSysctrl2, kVolMask, kMuteVol)) ok = false;
++    if (!updateBits(ops, ch, kRegSysctrl, kBitPwdn | kBitAmppd, kBitPwdn | kBitAmppd)) ok = false;
++    return ok;
++}
++
++template <class Ops>
++bool configureAmp(Ops &ops, unsigned ch, const RegPair *regs, unsigned count,
++                  uint16_t *outExpectedI2s, uint16_t *outProfileTxen) {
++    if (!regs || count == 0u) return false;
++    for (unsigned i = 0; i < count; ++i) {
++        if (!isAllowedProfileReg(regs[i].reg)) return false;
++    }
++    if (!ops.write(ch, kRegId, kSoftResetVal)) return false;
++    ops.sleepMs(2u);
++    uint16_t expectedI2s = 0u;
++    uint16_t profileTxen = 0u;
++    bool sawI2s = false;
++    for (unsigned i = 0; i < count; ++i) {
++        const uint16_t r = regs[i].reg;
++        const uint16_t raw = regs[i].value;
++        if (r == kRegI2sctrl1) { expectedI2s = raw; sawI2s = true; }
++        if (r == kRegSysctrl) { profileTxen = uint16_t(raw & kBitTxen); }
++        if (!ops.write(ch, uint8_t(r), sanitizeProfileReg(r, raw))) return false;
++    }
++    if (!sawI2s) return false;
++    uint16_t ctl = 0u, i2s = 0u, intm = 0u;
++    if (!ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegI2sctrl1, i2s) || !ops.read(ch, kRegSysintm, intm)) {
++        return false;
++    }
++    if ((ctl & kParkedMask) != kParkedMask || (ctl & kBitTxen) != 0u || i2s != expectedI2s || intm != 0xffffu) {
++        return false;
++    }
++    if (outExpectedI2s) *outExpectedI2s = expectedI2s;
++    if (outProfileTxen) *outProfileTxen = profileTxen;
++    return true;
++}
++
++template <class Ops>
++bool fadeVolume(Ops &ops, unsigned ch, uint16_t from, uint16_t to, unsigned delayUs) {
++    uint16_t v = from;
++    for (;;) {
++        if (!updateBits(ops, ch, kRegSysctrl2, kVolMask, v)) return false;
++        if (v == to) return true;
++        ops.delayUs(delayUs);
++        v = nextFadeAtten(v, to, kFadeStep);
++    }
++}
++
++template <class Ops>
++bool stopAmp(Ops &ops, unsigned ch, uint16_t currentAtten) {
++    const uint16_t startVol = (currentAtten > kMuteVol) ? kMuteVol : currentAtten;
++    if (!updateBits(ops, ch, kRegSysctrl, kBitUlsHmute, kBitUlsHmute)) return parkAmpDown(ops, ch), false;
++    if (!fadeVolume(ops, ch, startVol, kMuteVol, 200u)) return parkAmpDown(ops, ch), false;
++    if (!updateBits(ops, ch, kRegSysctrl, kBitHmute, kBitHmute)) return parkAmpDown(ops, ch), false;
++    ops.sleepMs(10u);
++    if (!updateBits(ops, ch, kRegSysctrl, kBitTxen, 0u)) return parkAmpDown(ops, ch), false;
++    ops.sleepMs(1u);
++    if (!updateBits(ops, ch, kRegSysctrl, kBitPwdn | kBitAmppd, kBitPwdn | kBitAmppd)) return parkAmpDown(ops, ch), false;
++    return true;
++}
++
++template <class Ops>
++bool pollSysst(Ops &ops, unsigned ch, uint16_t needMask, unsigned maxPolls, uint16_t *outSysst, bool *outFaulted) {
++    uint16_t st = 0u;
++    for (unsigned i = 0; i < maxPolls; ++i) {
++        ops.sleepMs(2u);
++        if (!ops.read(ch, kRegSysst, st)) {
++            if (outSysst) *outSysst = st;
++            return false;
++        }
++        const SysstState state = classifySysst(st, needMask);
++        if (state == SysstState::fault) {
++            if (outSysst) *outSysst = st;
++            if (outFaulted) *outFaulted = true;
++            return false;
++        }
++        if (state == SysstState::ready) {
++            if (outSysst) *outSysst = st;
++            return true;
++        }
++    }
++    if (outSysst) *outSysst = st;
++    return false;
++}
++
++template <class Ops>
++bool startAmp(Ops &ops, unsigned ch, uint32_t requestedAtten, uint16_t profileTxen,
++              uint16_t *outSysst, bool *outFaulted) {
++    if (outFaulted) *outFaulted = false;
++    const uint16_t target = clampAttenuation(requestedAtten);
++
++    if (!updateBits(ops, ch, kRegSysctrl, kBitPwdn, 0u)) return false;
++    if (!pollSysst(ops, ch, kSysstPllLock, 15u, outSysst, outFaulted)) return false;
++
++    if (!updateBits(ops, ch, kRegSysctrl, kBitAmppd, 0u)) return false;
++    uint16_t ng = 0u;
++    if (!ops.read(ch, kRegNgctrl3, ng)) return false;
++    const uint16_t need = readyMaskForNoiseGate(ng);
++    if (!pollSysst(ops, ch, need, 12u, outSysst, outFaulted)) return false;
++
++    if (!updateBits(ops, ch, kRegSysctrl, kBitTxen | kBitHmute | kBitUlsHmute, profileTxen)) return false;
++    if (!fadeVolume(ops, ch, kMuteVol, target, 150u)) return false;
++
++    uint16_t ctl = 0u, vol = 0u;
++    if (!ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegSysctrl2, vol)) return false;
++    if ((ctl & kParkedMask) != 0u || (vol & kVolMask) != target) return false;
++    return true;
++}
++
++}  // namespace elden::aw88461
+diff --git a/drivers/soc/audio/CapturePipeline.cpp b/drivers/soc/audio/CapturePipeline.cpp
+index b9fd43f..a2a0ac1 100644
+--- a/drivers/soc/audio/CapturePipeline.cpp
++++ b/drivers/soc/audio/CapturePipeline.cpp
+@@ -32,6 +32,7 @@ bool want, attempted, dspLost, streaming, clocksHeld, cleaningGraph;
+ GraphLeftovers graphLeft, clocksLeft;
+ int16_t fifo[fifoFrames][channels];
+ unsigned wr, rd, frames, level=100, starts, stops, dropped, prmReleased;
++unsigned rawPeakCh0, rawPeakCh1, rawNonZeroFrames, popCalls, popFrames;
+ bool mute;
+ 
+ void state(Phase p, const char *label) {
+@@ -115,7 +116,7 @@ void cleanup(bool graphFirst) {
+ void begin() {
+     IOLockLock(lock);
+     bool beginNow=needsStartLocked();
+-    if(beginNow) { openedEpoch=epoch; attempted=true; frames=wr=rd=0; }
++    if(beginNow) { openedEpoch=epoch; attempted=true; frames=wr=rd=0; rawPeakCh0=rawPeakCh1=rawNonZeroFrames=popCalls=popFrames=0; }
+     IOLockUnlock(lock);
+     if(!beginNow) return;
+     if(!preparePcmWindow()) {
+@@ -143,7 +144,19 @@ void copyPeriod(const ArAnswer &answer) {
+     const unsigned offset=pcmDirectionBytes+pump.last_slot*periodBytes+answer.offset;
+     void *src=pcmAt(offset);
+     dmaInvalidate(src,answer.data_bytes);
++    const auto *samples=static_cast<const int16_t *>(src);
++    unsigned p0=0, p1=0, nz=0;
++    for(unsigned i=0;i<n;++i) {
++        const int s0=samples[i*channels], s1=samples[i*channels+1];
++        const unsigned a0=unsigned(s0<0?-s0:s0), a1=unsigned(s1<0?-s1:s1);
++        if(a0>p0) p0=a0;
++        if(a1>p1) p1=a1;
++        if(a0||a1) ++nz;
++    }
+     IOLockLock(lock);
++    if(p0>rawPeakCh0) rawPeakCh0=p0;
++    if(p1>rawPeakCh1) rawPeakCh1=p1;
++    rawNonZeroFrames+=nz;
+     if(want && epoch==openedEpoch) {
+         unsigned discard=n>(fifoFrames-frames)?n-(fifoFrames-frames):0;
+         if(discard) { rd=(rd+discard)%fifoFrames; frames-=discard; dropped+=discard; }
+@@ -158,6 +171,13 @@ void stats() {
+     service->setProperty("CaptureReturnedPeriods",pump.returned,32);
+     service->setProperty("CaptureReturnedBytes",pump.returned_bytes,64);
+     service->setProperty("CaptureDroppedFIFOFrames",dropped,32);
++    service->setProperty("CaptureRawPeakCh0",rawPeakCh0,32);
++    service->setProperty("CaptureRawPeakCh1",rawPeakCh1,32);
++    service->setProperty("CaptureRawNonZeroFrames",rawNonZeroFrames,32);
++    service->setProperty("CapturePopCalls",popCalls,32);
++    service->setProperty("CapturePopFrames",popFrames,32);
++    service->setProperty("CaptureControlLevel",level,32);
++    service->setProperty("CaptureControlMute",mute?kOSBooleanTrue:kOSBooleanFalse);
+ }
+ void runGraph(uint64_t now,bool allowCommand) {
+     bool wanted=stillWanted();
+@@ -214,9 +234,11 @@ void requestLocked(bool input) {
+     want=input; ++epoch; frames=wr=rd=0;
+ }
+ unsigned popLocked(int16_t *dst,unsigned count) {
++    ++popCalls;
+     if(!want) return 0;
+     unsigned n=count<frames?count:frames;
+     if(!n) return 0;
++    popFrames+=n;
+     unsigned first=n<fifoFrames-rd?n:fifoFrames-rd;
+     if(first) memcpy(dst,fifo[rd],first*sizeof(fifo[0]));
+     if(n>first) memcpy(dst+first*channels,fifo,(n-first)*sizeof(fifo[0]));
+diff --git a/drivers/soc/audio/ErhaiAudio.cpp b/drivers/soc/audio/ErhaiAudio.cpp
+index 0e7d8fa..a023619 100644
+--- a/drivers/soc/audio/ErhaiAudio.cpp
++++ b/drivers/soc/audio/ErhaiAudio.cpp
+@@ -1,3 +1,4 @@
++#include <pexpert/pexpert.h>
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // One ADSP client services both directions and dispatches their independent graph and data replies.
+ // Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
+@@ -11,7 +12,10 @@
+ #include "HardwareJobs.h"
+ #include "AudioRecovery.h"
+ #include "AudioPcm.h"
++#include "ErhaiAudioBoard.h"
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+ #include "CapturePipeline.h"
++#endif
+ #include "OutputVolume.h"
+ #include "SpeakerRoute.h"
+ #include "TouchRotation.h"
+@@ -98,7 +102,11 @@ void running(void *,int out,int input) {
+     const bool wasOut=requested;
+     requested=out;
+     if(out && !wasOut) ++playbackEpoch;
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+     erhaicapture::requestLocked(input);
++#else
++    (void)input;
++#endif
+     wake(); IOLockUnlock(lock);
+ }
+ unsigned play(void *,const int16_t *,unsigned count) {
+@@ -122,13 +130,21 @@ void control(void *,int level,int muted) {
+ }
+ unsigned capture(void *,int16_t *stereo,unsigned count) {
+     IOLockLock(lock);
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+     unsigned n=inputAvailable ? erhaicapture::popLocked(stereo,count) : 0;
++#else
++    (void)stereo; (void)count; unsigned n=0;
++#endif
+     IOLockUnlock(lock);
+     return n;
+ }
+ void inputControl(void *,int level,int muted) {
+     IOLockLock(lock);
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+     erhaicapture::controlLocked(level,muted);
++#else
++    (void)level; (void)muted;
++#endif
+     IOLockUnlock(lock);
+ }
+ const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
+@@ -380,7 +396,9 @@ void packet(const Message &m) {
+             }
+         }
+     }
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+     erhaicapture::packet(m.bytes,m.size,answer,kind);
++#endif
+ }
+ void worker(void *,wait_result_t) {
+     service->setProperty("PlaybackStartupPhase","waiting for channel registration");
+@@ -398,7 +416,22 @@ void worker(void *,wait_result_t) {
+     }
+     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
+     service->setProperty("PlaybackStartupPhase","waiting for channel up");
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
++#if defined(ERHAI_AUDIO_AMP_AW88461) && ERHAI_AUDIO_AMP_AW88461
++    uint32_t eldenMicArg = 0;
++    PE_parse_boot_argn("elden-audio-mic", &eldenMicArg, sizeof(eldenMicArg));
++    const bool eldenMicOn = (eldenMicArg == 1u);
++    service->setProperty("EldenAudioMicEnabled", eldenMicOn ? kOSBooleanTrue : kOSBooleanFalse);
++    const bool captureResources = eldenMicOn
++        ? erhaicapture::initialize(service,lock,channel,wake)
++        : (initializeHardwareJobs(lock,wake), false);
++#else
+     const bool captureResources=erhaicapture::initialize(service,lock,channel,wake);
++#endif
++#else
++    initializeHardwareJobs(lock,wake);
++    const bool captureResources=false;
++#endif
+     bool spfAnnounced=false;
+     uint64_t dspCheck=0, droppedSeen=0;
+     Sm8750AdspHealth health={};
+@@ -423,7 +456,9 @@ void worker(void *,wait_result_t) {
+                   seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
+             tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
+             if(started) abortGraph(ArSeqErrDspDown,true);
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+             erhaicapture::disconnect(true);
++#endif
+             service->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
+             service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
+         }
+@@ -432,7 +467,9 @@ void worker(void *,wait_result_t) {
+             gpr_spf_init(&probe,GPR_PORT_APM,0);
+             probeDeadline=0; spfAnnounced=false;
+             leftovers.reset();
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
+             erhaicapture::reconnect();
++#endif
+             service->setProperty("PlaybackStartupPhase","probing SPF");
+         }
+         if(has) packet(m);
+@@ -468,21 +505,36 @@ void worker(void *,wait_result_t) {
+             failedEpoch=epoch;
+             notifyStopped();
+         }
+-        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!erhaicapture::commandPending(),epoch);
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
++        const bool capPending=erhaicapture::commandPending();
++#else
++        const bool capPending=false;
++#endif
++        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!capPending,epoch);
+         if(output && !started && !ready && failedEpoch!=epoch) {
+             failedEpoch=epoch;
+             notifyStopped();
+         }
+-        if(probe.state==SpfReady || erhaicapture::active())
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
++        if(captureResources && (probe.state==SpfReady || erhaicapture::active()))
+             erhaicapture::advance(now,!started || seq.state!=ArSeqWaiting);
+-        publishReady(ready,ready && erhaicapture::usable());
++        const bool capUsable=captureResources && erhaicapture::usable();
++        const bool capActive=erhaicapture::active();
++#else
++        const bool capUsable=false;
++        const bool capActive=false;
++#endif
++        publishReady(ready,ready && capUsable);
+         IOLockLock(lock);
+         // Run a pending new open after its previous graph has finished unwinding.
+-        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
+-                       (inputAvailable && !erhaicapture::active() && erhaicapture::needsStartLocked());
++        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch)
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
++                       || (inputAvailable && !capActive && erhaicapture::needsStartLocked())
++#endif
++                       ;
+         if(!wakeup && !rx.count && !needStart) {
+-            if(started || erhaicapture::active() || (link.up && !dsp.down && probe.state!=SpfReady)) {
+-                const unsigned waitMs=(started||erhaicapture::active())?10:100;
++            if(started || capActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
++                const unsigned waitMs=(started||capActive)?10:100;
+                 const uint64_t sleepStart=nowMs();
+                 uint64_t deadline;
+                 clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
+@@ -509,6 +561,12 @@ extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
+ class ErhaiAudio : public IOService {
+     OSDeclareDefaultStructors(ErhaiAudio);
+ public:
++#if defined(ERHAI_AUDIO_AMP_AW88461) && ERHAI_AUDIO_AMP_AW88461
++    IOService *probe(IOService *provider, SInt32 *score) override {
++        if (eldenAudioMode() == 0u) return nullptr;
++        return IOService::probe(provider, score);
++    }
++#endif
+     IOReturn setProperties(OSObject *properties) override {
+         auto *dict=OSDynamicCast(OSDictionary,properties);
+         auto *value=dict?dict->getObject(speakerRotationKey):nullptr;
+@@ -526,6 +584,11 @@ public:
+     }
+     bool start(IOService *provider) override {
+         if(!IOService::start(provider)||service) return false;
++#if defined(ERHAI_AUDIO_AMP_AW88461) && ERHAI_AUDIO_AMP_AW88461
++        setProperty("EldenAudioAmp", "AW88461");
++        setProperty("EldenAudioMode", uint64_t(eldenAudioMode()), 32);
++        setProperty("EldenAudioAtten", uint64_t(eldenAudioAtten()), 32);
++#endif
+         lock=IOLockAlloc(); if(!lock) return false;
+         static const Sm8750AdspClient client={linkState,receive};
+         service=this;
+diff --git a/drivers/soc/audio/Hardware.h b/drivers/soc/audio/Hardware.h
+index a66c9c6..5687594 100644
+--- a/drivers/soc/audio/Hardware.h
++++ b/drivers/soc/audio/Hardware.h
+@@ -47,4 +47,6 @@ bool ampsProbe();
+ int ampsOn(void *);
+ int ampsOff(void *);
+ bool tdmPins(bool enable);
++unsigned eldenAudioMode();
++unsigned eldenAudioAtten();
+ }
+diff --git a/drivers/soc/audio/Sm8750Audio/AudioSequence.c b/drivers/soc/audio/Sm8750Audio/AudioSequence.c
+index cd64e11..e3e30dc 100644
+--- a/drivers/soc/audio/Sm8750Audio/AudioSequence.c
++++ b/drivers/soc/audio/Sm8750Audio/AudioSequence.c
+@@ -180,8 +180,8 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
+ 
+ /* ---------------------------------------------------------------------------------------------------- piano's speaker plan */
+ static const ArSpeakerPlan *plan(const ArSeq *s) {return (const ArSpeakerPlan *)s->context;}
+-static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);}
+-static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, 0);}
++static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_SPK_BIT_CLK_ID, AR_TDM_BIT_CLOCK);}
++static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_SPK_BIT_CLK_ID, 0);}
+ static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_speaker_device(o, c, s->port, t);}
+ static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);}
+ static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_logger(o, c, s->port, t);}
+diff --git a/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp b/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+index f3f091f..3f1d18a 100644
+--- a/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
++++ b/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+@@ -306,7 +306,11 @@ void Sm8750AudioDevice::free() {
+ void Sm8750AudioDevice::publish(IORegistryEntry *e) {
+     e->setProperty("device UID", uid);
+     e->setProperty("device name", uid);
++#if defined(ERHAI_BOARD_ELDEN) && ERHAI_BOARD_ELDEN
++    e->setProperty("device manufacturer", "Lenovo");
++#else
+     e->setProperty("device manufacturer", "OnePlus");
++#endif
+     e->setProperty("model UID", uid);
+     setNumber(e, "transport type", TransportBuiltIn);
+     setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
+diff --git a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c
+index c0869d4..422223b 100644
+--- a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c
++++ b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c
+@@ -22,6 +22,7 @@
+ #define PROP_PORT_INFO 0x08001015u
+ #define PARAM_HW_EP_MF 0x08001017u
+ #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
++#define PARAM_I2S_INTF 0x08001019u
+ #define PARAM_TDM_INTF 0x0800101Bu
+ #define PARAM_PCM_OUTPUT 0x08001008u
+ #define PARAM_MEDIA_FORMAT 0x0800100Cu
+@@ -161,7 +162,7 @@ uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port,
+ {
+     static const Sg sg = {AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
+     static const Container c = {AR_SG_SPEAKER, POS_STREAM};
+-    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_MOD_TDM_SINK, AR_IID_SPK_TDM, 1, 0}};
++    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_SPK_SINK_MOD, AR_IID_SPK_TDM, 1, 0}};
+     static const Link l[] = {{AR_IID_SPK_LOG, AR_IID_SPK_MFC}, {AR_IID_SPK_MFC, AR_IID_SPK_TDM}};
+     return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2, 0);
+ }
+@@ -255,11 +256,16 @@ uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, u
+     W w;
+     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+     const uint32_t cmd = cmd_payload_start(&w);
++#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
++    /* Retain the 4-channel stream buffer ABI; let MFC downmix duplicated L/R into 2-channel FL/FR. */
++    mfc_output(&w, AR_IID_SPK_MFC, f, 1);
++#else
+     mfc_output(&w, AR_IID_SPK_MFC, f, 0);
+     const uint32_t mixing = param_begin(&w, AR_IID_SPK_MFC, 0x0800101fu);
+     for (unsigned i = 0; i < sizeof(erhai_speaker_mix) / sizeof(*erhai_speaker_mix); ++i)
+         put32(&w, erhai_speaker_mix[i]);
+     param_end(&w, mixing);
++#endif
+     cmd_payload_end(&w, cmd);
+     return finish(&w);
+ }
+@@ -270,6 +276,15 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
+     W w;
+     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+     const uint32_t cmd = cmd_payload_start(&w);
++#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
++    /* Secondary MI2S SD1 (sd_line_idx=2, ws_src=1 internal), verified from TB322FC ACDB. */
++    const uint32_t at = param_begin(&w, AR_IID_SPK_TDM, PARAM_I2S_INTF);
++    put32(&w, t->lpaif_type); put32(&w, t->intf_idx);
++    put16(&w, 2u); put16(&w, 1u);
++    param_end(&w, at);
++    hw_ep_mf(&w, AR_IID_SPK_TDM, f);
++    frame_size_factor(&w, AR_IID_SPK_TDM);
++#else
+     const uint32_t at = param_begin(&w, AR_IID_SPK_TDM, PARAM_TDM_INTF);
+     put32(&w, t->lpaif_type); put32(&w, t->intf_idx); put16(&w, t->sync_src); put16(&w, t->data_out_enable);
+     put32(&w, t->slot_mask); put16(&w, t->slots); put16(&w, t->slot_width); put16(&w, t->sync_mode); put16(&w, t->invert_sync);
+@@ -283,6 +298,7 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
+     const uint32_t lane = param_begin(&w, AR_IID_SPK_TDM, 0x0800106au);
+     put32(&w, 2);
+     param_end_aligned(&w, lane, 4);
++#endif
+     cmd_payload_end(&w, cmd);
+     return finish(&w);
+ }
+diff --git a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h
+index 81b5ff7..9d08329 100644
+--- a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h
++++ b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h
+@@ -40,7 +40,13 @@ extern "C" {
+ #define AR_MOD_PCM_CNV 0x07001003u
+ #define AR_MOD_PCM_ENC 0x07001004u
+ #define AR_MOD_PCM_DEC 0x07001005u
++#define AR_MOD_I2S_SINK 0x0700100Au
+ #define AR_MOD_TDM_SINK 0x0700100Eu
++#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
++#define AR_SPK_SINK_MOD AR_MOD_I2S_SINK
++#else
++#define AR_SPK_SINK_MOD AR_MOD_TDM_SINK
++#endif
+ #define AR_MOD_MFC 0x07001015u
+ #define AR_MOD_LOG 0x0700101Au
+ #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
+@@ -148,7 +154,13 @@ int ar_dsp_address(uint64_t phys, uint32_t stream_id, uint64_t *out);
+ #define AR_OP_PRM_RELEASE 0x01001010u
+ #define AR_OP_PRM_REQUEST_DONE 0x02001002u
+ #define AR_OP_PRM_RELEASE_DONE 0x02001003u
++#define AR_CLK_SEC_MI2S_IBIT 0x102u  /* secondary MI2S internal bit clock: PRM id */
+ #define AR_CLK_SEC_TDM_IBIT 0x202u   /* the secondary TDM's internal bit clock: PRM's id (the DT's index is 37 = 0x25) */
++#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
++#define AR_SPK_BIT_CLK_ID AR_CLK_SEC_MI2S_IBIT
++#else
++#define AR_SPK_BIT_CLK_ID AR_CLK_SEC_TDM_IBIT
++#endif
+ #define AR_CLK_VA_CORE_MCLK 0x307u   /* PRM's VA core mclk: not what piano's VA macro names (below) */
+ /* piano's VA macro (DT codec@7660000) names <q6prmcc 0x39 1> as its "mclk": DT index 57 = LPASS_CLK_ID_TX_CORE_MCLK, PRM's 0x30c
+  * (the same clock the TX macro names), at twice the macro's 9.6 MHz as Ubuntu's VA macro sets it, attribute 1 ("couple no"); its
+diff --git a/drivers/soc/audio/Sm8750Audio/tests/mi2s_sd1_host.c b/drivers/soc/audio/Sm8750Audio/tests/mi2s_sd1_host.c
+new file mode 100644
+index 0000000..c4b4d13
+--- /dev/null
++++ b/drivers/soc/audio/Sm8750Audio/tests/mi2s_sd1_host.c
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Verify Secondary MI2S SD1 AudioReach packet encoding for elden (TB322FC). */
++#include "AudioSequence.h"
++#include <assert.h>
++#include <stdio.h>
++
++static uint32_t words[512];
++static uint8_t *data = (uint8_t *)words;
++
++int main(void) {
++    ArSpeakerPlan p = {0};
++    ar_speaker_defaults(&p);
++    assert(p.stream.bits == 16 && p.stream.channels == 4);
++    assert(p.slots.channels == 2 && p.slots.bits == 32 && p.slots.rate == 48000);
++
++    unsigned n = ar_open_speaker_device(data, sizeof(words), 1, 1);
++    assert(n > 0);
++    int i2s_sink = 0;
++    for (unsigned i = 0; i < n / 4; ++i) {
++        if (words[i] == AR_MOD_I2S_SINK && words[i + 1] == AR_IID_SPK_TDM) ++i2s_sink;
++        assert(words[i] != AR_MOD_TDM_SINK);
++    }
++    assert(i2s_sink == 1);
++
++    n = ar_config_speaker_tdm(data, sizeof(words), 1, 2, &p.tdm, &p.slots);
++    assert(n == 128u && words[9] == n - 40u && words[11] == 0x08001019u);
++    assert(words[14] == 0u && words[15] == 1u && words[16] == 0x00010002u); /* SD1=2, internal WS=1 */
++    assert(words[22] == 48000u && words[23] == 0x00020020u && words[30] == 1u);
++
++    n = ar_config_speaker_mfc(data, sizeof(words), 1, 3, &p.slots);
++    assert(n == 68u && words[14] == 48000u && words[15] == 0x00020020u && words[16] == 0x00020001u);
++
++    n = ar_prm_clock(data, sizeof(words), 1, 4, AR_SPK_BIT_CLK_ID, AR_TDM_BIT_CLOCK);
++    assert(n == 76u && words[15] == 0x102u && words[16] == 3072000u);
++
++    puts("PASS mi2s_sd1_host: I2S sink 0x0700100a, PARAM_I2S_INTF 0x08001019 SD1, PRM clk 0x102 @ 3.072 MHz");
++    return 0;
++}
+diff --git a/drivers/soc/audio/aw-profile.py b/drivers/soc/audio/aw-profile.py
+index df5e8ec..8bcff36 100644
+--- a/drivers/soc/audio/aw-profile.py
++++ b/drivers/soc/audio/aw-profile.py
+@@ -2,35 +2,89 @@
+ # SPDX-License-Identifier: BSD-2-Clause-Patent
+ """Decode model profiles from the stock Awinic ACF v1 directory."""
+ import hashlib
++import os
+ from pathlib import Path
+ import struct
+ import sys
+ import tomllib
+ 
+ repo = Path(__file__).resolve().parents[3]
++args = sys.argv[1:]
++board = os.environ.get('ERHAI_BOARD', 'erhai')
++if '--board' in args:
++    i = args.index('--board')
++    board = args[i + 1]
++    del args[i:i + 2]
++out_path = Path(args[0])
++pins = tomllib.loads((repo / 'pins/audio.lock.toml').read_text())['file']
++
++if board == 'elden':
++    pin = next(p for p in pins if p.get('board') == 'elden' and p['name'] == 'aw882xx_acf.bin')
++    data = (repo / 'firmware/vendor/elden/audio' / pin['name']).read_bytes()
++    digest_hex = hashlib.sha256(data).hexdigest()
++    if digest_hex != pin['sha256']:
++        raise ValueError(f'unexpected elden ACF digest: {digest_hex} != {pin["sha256"]}')
++    size, count, start, version = struct.unpack_from('<4I', data, 52)
++    if int.from_bytes(data[:4], 'little') != 0x0a15f908 or version != 1 or size != count * 64 or start + size > len(data):
++        raise ValueError('unsupported elden ACF directory')
++    profiles = {}
++    for i in range(count):
++        entry = start + i * 64
++        channel, _, _, prof_mode, kind, length, offset, _ = struct.unpack_from('<4H4I', data, entry + 20)
++        if kind != 4 or prof_mode != 0:
++            continue
++        if data[entry + 4:entry + 12] != b'aw88461\x00':
++            raise ValueError('unexpected elden ACF chip identity')
++        n, = struct.unpack_from('<I', data, offset + 60)
++        if 64 + 4 * n != length or offset + length > len(data) or channel in profiles:
++            raise ValueError('invalid elden register payload')
++        regs = list(struct.iter_unpack('<2H', data[offset + 64:offset + length]))
++        if not regs or regs.pop() != (0xff, 0):
++            raise ValueError('missing AW88461 sentinel (0xff, 0)')
++        if len(regs) != 74 or any(reg < 3 or reg > 0x6d for reg, _ in regs):
++            raise ValueError('elden preset register range violation')
++        reg_map = dict(regs)
++        if reg_map.get(4) != 0xf240 or reg_map.get(5) != 11:
++            raise ValueError(f'unexpected elden SYSCTRL/SYSCTRL2: {reg_map.get(4):#x}/{reg_map.get(5)}')
++        profiles[channel] = regs
++    if set(profiles) != {0, 1}:
++        raise ValueError('incomplete elden stereo Music profiles')
++    sha_bytes = ', '.join(f'0x{b:02x}u' for b in bytes.fromhex(digest_hex))
++    rows = [', '.join(f'{{0x{r:02x}u, 0x{v:04x}u}}' for r, v in profiles[ch]) for ch in (0, 1)]
++    out_path.write_text(
++        '// SPDX-License-Identifier: LicenseRef-Lenovo-TB322FC-Stock\n'
++        '#pragma once\n'
++        '#include "Aw88461Logic.h"\n'
++        'static constexpr unsigned char elden_aw88461_acf_sha256[32] = {' + sha_bytes + '};\n'
++        'static constexpr elden::aw88461::RegPair elden_aw88461_profile[2][74] = {\n'
++        + ''.join('    {' + r + '},\n' for r in rows)
++        + '};\n'
++    )
++    sys.exit(0)
++
+ name = 'aw88261_acf.bin'
+-pin = next(p for p in tomllib.loads((repo/'pins/audio.lock.toml').read_text())['file'] if p['name']==name)
+-data = (repo/'firmware/vendor/erhai/audio'/name).read_bytes()
++pin = next(p for p in pins if p.get('board', 'erhai') == 'erhai' and p['name'] == name)
++data = (repo / 'firmware/vendor/erhai/audio' / name).read_bytes()
+ if hashlib.sha256(data).hexdigest() != pin['sha256']:
+     raise ValueError('unexpected ACF digest')
+-size, count, start, version = struct.unpack_from('<4I',data,52)
+-if int.from_bytes(data[:4],'little')!=0x0a15f908 or version!=1 or size!=count*64 or start+size>len(data):
++size, count, start, version = struct.unpack_from('<4I', data, 52)
++if int.from_bytes(data[:4], 'little') != 0x0a15f908 or version != 1 or size != count * 64 or start + size > len(data):
+     raise ValueError('unsupported ACF directory')
+ profiles = {}
+ for i in range(count):
+-    channel, _, _, profile, kind, length, offset, _ = struct.unpack_from('<4H4I',data,start+i*64+20)
+-    if kind!=4 or profile!=0:
++    channel, _, _, profile, kind, length, offset, _ = struct.unpack_from('<4H4I', data, start + i * 64 + 20)
++    if kind != 4 or profile != 0:
+         continue
+-    n, = struct.unpack_from('<I',data,offset+60)
+-    if 64+4*n!=length or offset+length>len(data) or channel in profiles:
++    n, = struct.unpack_from('<I', data, offset + 60)
++    if 64 + 4 * n != length or offset + length > len(data) or channel in profiles:
+         raise ValueError('invalid register payload')
+-    regs = list(struct.iter_unpack('<2H',data[offset+64:offset+length]))
+-    if any(reg>=0x70 for reg,_ in regs):
++    regs = list(struct.iter_unpack('<2H', data[offset + 64:offset + length]))
++    if any(reg >= 0x70 for reg, _ in regs):
+         raise ValueError('preset contains a test/efuse register')
+-    profiles[channel]=regs
+-if set(profiles)!=set(range(8)) or len(set(map(len,profiles.values())))!=1:
++    profiles[channel] = regs
++if set(profiles) != set(range(8)) or len(set(map(len, profiles.values()))) != 1:
+     raise ValueError('incomplete music profiles')
+-rows = [', '.join(f'{{0x{r:02x},0x{v:04x}}}' for r,v in profiles[ch]) for ch in range(8)]
+-Path(sys.argv[1]).write_text('// SPDX-License-Identifier: LicenseRef-OnePlus-C34-Stock\n'
+-    'static const struct { unsigned short reg, value; } profile[8]['+str(len(profiles[0]))+'] = {\n'
+-    +''.join('    {'+r+'},\n' for r in rows)+'};\n')
++rows = [', '.join(f'{{0x{r:02x},0x{v:04x}}}' for r, v in profiles[ch]) for ch in range(8)]
++out_path.write_text('// SPDX-License-Identifier: LicenseRef-OnePlus-C34-Stock\n'
++    'static const struct { unsigned short reg, value; } profile[8][' + str(len(profiles[0])) + '] = {\n'
++    + ''.join('    {' + r + '},\n' for r in rows) + '};\n')
+diff --git a/drivers/soc/audio/board-header.py b/drivers/soc/audio/board-header.py
+index 1a6ac2f..458eed6 100644
+--- a/drivers/soc/audio/board-header.py
++++ b/drivers/soc/audio/board-header.py
+@@ -10,15 +10,24 @@ lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once']
+ for key, value in board['adsp'].items():
+     lines.append(f'#define ERHAI_ADSP_{key.upper()} {value:#x}ULL')
+ audio = board['audio']
++iface = audio.get('interface', 'tdm')
++amp = audio.get('amp', 'aw88261')
++lines.append(f'#define ERHAI_AUDIO_INTERFACE_MI2S_SD1 {1 if iface == "mi2s_sd1" else 0}U')
++lines.append(f'#define ERHAI_AUDIO_AMP_AW88461 {1 if amp == "aw88461" else 0}U')
+ for key in ('tlmm', 'smmu', 'smmu_size', 'tdm_slots', 'sample_rate', 'slot_width'):
+     lines.append(f'#define ERHAI_AUDIO_{key.upper()} {audio[key]:#x}U')
+ def array(key, values):
+-    lines.append(f'static const unsigned {key}[] = {{' + ', '.join(hex(v) for v in values) + '};')
+-array('erhai_speaker_mix', audio['speaker_mix'])
+-array('erhai_speaker_route', [v for row in audio['speaker_route'] for v in row])
++    vals = list(values) if values else [0]
++    lines.append(f'static const unsigned {key}[] = {{' + ', '.join(hex(v) for v in vals) + '};')
++mix = audio.get('speaker_mix', [])
++lines.append(f'#define ERHAI_AUDIO_HAS_SPEAKER_MIX {1 if mix else 0}U')
++array('erhai_speaker_mix', mix)
++default_route = [[0, 1, 0, 1], [1, 1, 0, 0], [1, 0, 1, 0], [0, 0, 1, 1]]
++array('erhai_speaker_route', [v for row in audio.get('speaker_route', default_route) for v in row])
+ array('erhai_tdm_pins', audio['tdm_pins'])
+ array('erhai_i2c_pins', [p for pair in audio['i2c_pins'] for p in pair])
+ array('erhai_amp_channels', [n for group in audio['amp_channels'] for n in group])
++array('erhai_smartpa_addrs', audio.get('smartpa_addresses', [0x34, 0x35, 0x36]))
+ streams = []
+ for sid, mask in audio['pcm_stream_groups']:
+     subset = mask
+diff --git a/drivers/soc/audio/compile.py b/drivers/soc/audio/compile.py
+index c2a03ff..53cd948 100644
+--- a/drivers/soc/audio/compile.py
++++ b/drivers/soc/audio/compile.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: BSD-2-Clause-Patent
+ """Compile the remote processor service and its audio client against this kernel."""
++import os
+ from pathlib import Path
+ import runpy
+ import subprocess
+@@ -13,9 +14,11 @@ local = repo / 'drivers/soc'
+ audio = local / 'audio/Sm8750Audio'
+ power = local / 'power'
+ adsp = power / 'Sm8750Power'
++board = os.environ.get('ERHAI_BOARD', 'erhai')
++board_toml = repo / ('boards/elden/board.toml' if board == 'elden' else 'boards/erhai/board.toml')
+ drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
+-subprocess.run([sys.executable, local/'audio/board-header.py', repo/'boards/erhai/board.toml', work/'ErhaiAudioBoard.h'], check=True)
+-subprocess.run([sys.executable, local/'audio-input/board-header.py', repo/'boards/erhai/board.toml', work/'ErhaiMicBoard.h'], check=True)
++subprocess.run([sys.executable, local/'audio/board-header.py', board_toml, work/'ErhaiAudioBoard.h'], check=True)
++subprocess.run([sys.executable, local/'audio-input/board-header.py', board_toml, work/'ErhaiMicBoard.h'], check=True)
+ deps = [work, drivers['INCLUDE']]
+ targets = sys.argv[1:] or ['ErhaiAdsp', 'ErhaiAudio']
+ if 'ErhaiAdsp' in targets:
+@@ -26,7 +29,19 @@ if 'ErhaiAdsp' in targets:
+                               common/'fat/FatVolume.c', common/'mdt/QcomMdt.c', common/'scm/Sm8750Scm.c'],
+                               [adsp, *deps], descriptor=local/'adsp/ErhaiAdsp.json')
+ if 'ErhaiAudio' in targets:
+-    subprocess.run([sys.executable, local/'audio/aw-profile.py', work/'AwProfile.h'], check=True)
+-    drivers['compile_driver']('ErhaiAudio', [*sorted((local/'audio').glob('*.cpp')), *sorted((local/'audio-input').glob('*.cpp')),
++    subprocess.run([sys.executable, local/'audio/aw-profile.py', '--board', board, work/'AwProfile.h'], check=True)
++    if board == 'elden':
++        audio_cpps = [local/'audio/ErhaiAudio.cpp', local/'audio/Aw88461.cpp',
++                      local/'audio/CapturePipeline.cpp', local/'audio/PcmDma.cpp',
++                      local/'audio/HardwareJobs.cpp']
++        audio_cpps += sorted((local/'audio-input').glob('*.cpp'))
++        defines = []
++        includes = [local/'audio', local/'audio-input', audio, *deps, adsp]
++    else:
++        audio_cpps = [p for p in sorted((local/'audio').glob('*.cpp')) if p.name != 'Aw88461.cpp']
++        audio_cpps += sorted((local/'audio-input').glob('*.cpp'))
++        defines = []
++        includes = [local/'audio', local/'audio-input', audio, *deps, adsp]
++    drivers['compile_driver']('ErhaiAudio', [*audio_cpps,
+                               *(audio/n for n in ('Sm8750Gpr.c','Sm8750AudioReach.c','AudioSequence.c'))],
+-                              [local/'audio', local/'audio-input', audio, *deps, adsp], descriptor=local/'audio/ErhaiAudio.json')
++                              includes, defines, descriptor=local/'audio/ErhaiAudio.json')
+diff --git a/drivers/soc/audio/tests/aw88461_host.cpp b/drivers/soc/audio/tests/aw88461_host.cpp
+new file mode 100644
+index 0000000..10899b5
+--- /dev/null
++++ b/drivers/soc/audio/tests/aw88461_host.cpp
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for Aw88461Logic.h: attenuation ceiling, register sanitization,
++// Noise-Gate SYSST mask, sticky fault abort, soft-reset configure, and pop-free fade stop.
++#include "../Aw88461Logic.h"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++using namespace elden::aw88461;
++
++struct FakeAmp {
++    uint16_t regs[2][128] = {};
++    uint16_t sysstSeq[2][8] = {};
++    unsigned sysstIdx[2] = {};
++    unsigned sysstLen[2] = {};
++    unsigned totalSleepMs = 0;
++    unsigned totalDelayUs = 0;
++    bool softResetSeen[2] = {};
++    std::vector<uint16_t> volWrites[2];
++
++    bool read(unsigned ch, uint8_t reg, uint16_t &val) {
++        if (reg == kRegSysst && sysstLen[ch] > 0) {
++            unsigned idx = sysstIdx[ch] < sysstLen[ch] ? sysstIdx[ch]++ : sysstLen[ch] - 1;
++            val = sysstSeq[ch][idx];
++            return true;
++        }
++        val = regs[ch][reg];
++        return true;
++    }
++    bool write(unsigned ch, uint8_t reg, uint16_t val) {
++        if (reg == kRegId && val == kSoftResetVal) {
++            softResetSeen[ch] = true;
++            std::memset(regs[ch], 0, sizeof(regs[ch]));
++            regs[ch][kRegId] = kChipId;
++            return true;
++        }
++        regs[ch][reg] = val;
++        if (reg == kRegSysctrl2) volWrites[ch].push_back(uint16_t(val & kVolMask));
++        return true;
++    }
++    void sleepMs(unsigned ms) { totalSleepMs += ms; }
++    void delayUs(unsigned us) { totalDelayUs += us; }
++};
++
++int main() {
++    // 1. Hardware attenuation anti-burnout floor clamp
++    assert(clampAttenuation(0) == kMinHardwareAtten);
++    assert(clampAttenuation(11) == kMinHardwareAtten);
++    assert(clampAttenuation(106) == kMinHardwareAtten);
++    assert(clampAttenuation(107) == 107u);
++    assert(clampAttenuation(171) == 171u);
++    assert(clampAttenuation(9999) == kMuteVol);
++
++    // 2. Allowed profile register range (blocks eFuse >= 0x70 and ID/status < 0x03)
++    assert(!isAllowedProfileReg(0x00));
++    assert(!isAllowedProfileReg(0x01));
++    assert(!isAllowedProfileReg(0x02));
++    assert(isAllowedProfileReg(0x03));
++    assert(isAllowedProfileReg(0x6d));
++    assert(!isAllowedProfileReg(0x70));
++    assert(!isAllowedProfileReg(0xff));
++
++    // 3. Profile sanitization forces muted & powered-down state
++    assert(sanitizeProfileReg(kRegSysintm, 0x0000) == 0xffffu);
++    assert(sanitizeProfileReg(kRegSysctrl, 0xf240) == uint16_t((0xf240u | kParkedMask) & ~kBitTxen));
++    assert((sanitizeProfileReg(kRegSysctrl2, 0x000b) & kVolMask) == kMuteVol);
++
++    // 4. Noise-gate-aware SYSST ready mask & sticky fault classification
++    assert(readyMaskForNoiseGate(0x0651) == 0x0211u); // NG enabled -> switching bit not required
++    assert(readyMaskForNoiseGate(0x0650) == 0x0311u); // NG disabled -> switching bit required
++    assert(classifySysst(0x0211, 0x0211) == SysstState::ready);
++    assert(classifySysst(0x0211 | 0x0800, 0x0211) == SysstState::fault); // fault beats ready!
++    assert(classifySysst(0x0011 | 0x0002, 0x0011) == SysstState::fault);
++    assert(classifySysst(0x0001, 0x0011) == SysstState::waiting);
++
++    // 5. Full configure -> start -> pop-free stop sequence
++    FakeAmp fake;
++    const RegPair sampleProfile[] = {
++        {kRegSysintm, 0xffff},
++        {kRegSysctrl, 0xf240},
++        {kRegSysctrl2, 0x000b},
++        {kRegI2sctrl1, 0x24e8},
++        {kRegNgctrl3, 0x0651},
++    };
++    uint16_t expI2s = 0, txen = 0;
++    assert(configureAmp(fake, 0, sampleProfile, 5, &expI2s, &txen));
++    assert(fake.softResetSeen[0]);
++    assert(expI2s == 0x24e8 && txen == kBitTxen);
++    assert((fake.regs[0][kRegSysctrl] & kParkedMask) == kParkedMask);
++    assert((fake.regs[0][kRegSysctrl2] & kVolMask) == kMuteVol);
++
++    // Reject eFuse register in profile
++    const RegPair badProfile[] = {{0x74, 0x1234}};
++    assert(!configureAmp(fake, 0, badProfile, 1, &expI2s, &txen));
++
++    // Normal start with attempted illegal atten=0 -> clamped to kMinHardwareAtten (107)
++    fake.sysstSeq[0][0] = 0x0011; // PLL lock
++    fake.sysstSeq[0][1] = 0x0211; // Boost ready (NG on)
++    fake.sysstLen[0] = 2;
++    uint16_t st = 0;
++    bool faulted = false;
++    assert(startAmp(fake, 0, 0u, txen, &st, &faulted));
++    assert(!faulted && st == 0x0211u);
++    assert((fake.regs[0][kRegSysctrl2] & kVolMask) == kMinHardwareAtten);
++    assert((fake.regs[0][kRegSysctrl] & kBitTxen) == kBitTxen);
++    assert((fake.regs[0][kRegSysctrl] & kParkedMask) == 0u);
++    assert(fake.volWrites[0].size() > 5); // monotonically faded in
++
++    // Pop-free stop checks 10ms mute settle + 1ms TXEN settle + parked state
++    const unsigned sleepBefore = fake.totalSleepMs;
++    assert(stopAmp(fake, 0, kMinHardwareAtten));
++    assert(fake.totalSleepMs - sleepBefore >= 11u);
++    assert((fake.regs[0][kRegSysctrl] & kParkedMask) == kParkedMask);
++    assert((fake.regs[0][kRegSysctrl] & kBitTxen) == 0u);
++    assert((fake.regs[0][kRegSysctrl2] & kVolMask) == kMuteVol);
++
++    // 6. Sticky HW fault during start aborts immediately and flags faulted=true
++    fake.sysstIdx[0] = 0;
++    fake.sysstSeq[0][0] = 0x0011 | 0x0008; // fault bit 3 set
++    fake.sysstLen[0] = 1;
++    assert(!startAmp(fake, 0, 171u, txen, &st, &faulted));
++    assert(faulted);
++
++    std::puts("PASS aw88461_host: all attenuation, fault, soft-reset, and fade-stop invariants verified");
++    return 0;
++}

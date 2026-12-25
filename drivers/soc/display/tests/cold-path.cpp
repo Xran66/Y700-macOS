@@ -491,8 +491,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   CHECK(up.size() == 6 && up[0].what == -1 && up[1].what == int(kPanelVspGpio) && up[2].what == int(kPanelVsnGpio));
   if (up.size() == 6) {
     CHECK(up[1].us - up[0].us >= 2000 && up[2].us - up[1].us >= 8000 && up[3].us - up[2].us >= 10000);
-    CHECK(up[3].what == int(kPanelResetGpio) && up[3].on && !up[4].on && up[5].on && up[4].us - up[3].us >= 10000 &&
-          up[5].us - up[4].us >= 5000);
+    CHECK(up[3].what == int(kPanelResetGpio) && up[3].on && !up[4].on && up[5].on && up[4].us - up[3].us >= kPanelResetMs[0] * 1000 &&
+          up[5].us - up[4].us >= kPanelResetMs[1] * 1000);
   }
   // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL and the boot chain's words it changed reported, every configuration
   // word back as the boot chain left it (the command engine's as the tablet's boot chain sets them), DMA_CMD_OFFSET left alone.
@@ -660,6 +660,65 @@ static void refusals()
   }
 }
 
+
+static void testModeTimingSwitch()
+{
+  Model m;
+  boot(m);
+  if (sizeof(kModes) / sizeof(kModes[0]) >= 2) {
+    const Mode &m0 = kModes[0], &m1 = kModes[1];
+    const bool same = cold::samePixelClock(m0, m1);
+    if (kPanelWidth == 1904 && kPanelHeight == 3040 && m1.hz == 165) {
+      // elden CSOT PP8807HB1-1: 120 Hz and 165 Hz share the exact 172.87 MHz compressed pclk!
+      CHECK(same);
+      cold::Image im0{};
+      CHECK(cold::image(m0, &im0));
+      for (unsigned l = 0; l < 2; ++l) {
+        m.reg[kDsi[l] + kDsiActiveH] = im0.dsi.activeH;
+        m.reg[kDsi[l] + kDsiActiveV] = im0.dsi.activeV;
+        m.reg[kDsi[l] + kDsiTotal] = im0.dsi.total;
+        m.reg[kDsi[l] + kDsiActiveHsync] = im0.dsi.activeHsync;
+        m.reg[kDsi[l] + kDsiVsyncVpos] = im0.dsi.vsyncVpos;
+        m.reg[slices::intfReg(l + 1, kIntfConfig)] = 0x80800000u;
+        m.reg[slices::intfReg(l + 1, kIntfHsyncCtl)] = im0.intf.hsyncCtl;
+        m.reg[slices::intfReg(l + 1, kIntfVsyncPeriod)] = im0.intf.vsyncPeriod;
+        m.reg[slices::intfReg(l + 1, kIntfVsyncWidth)] = im0.intf.vsyncWidth;
+        m.reg[slices::intfReg(l + 1, kIntfDispVStart)] = im0.intf.dispVStart;
+        m.reg[slices::intfReg(l + 1, kIntfDispVEnd)] = im0.intf.dispVEnd;
+        m.reg[slices::intfReg(l + 1, kIntfDispHctl)] = im0.intf.dispHctl;
+        m.reg[slices::intfReg(l + 1, kIntfDataHctl)] = im0.intf.dataHctl;
+        m.reg[slices::intfReg(l + 1, kIntfProgFetch)] = im0.intf.vsyncPeriod - 20u * im0.timing.htotal;
+      }
+      cold::ModeBackup bk{};
+      const char *why = "";
+      CHECK(cold::applyModeTiming(m, m1, &bk, &why));
+      noViolations(m);
+      // Verify bit-exact 165 Hz DSI and INTF words on both links
+      CHECK(m.reg[kDsi[0] + kDsiActiveV] == 0x0c160036u && m.reg[kDsi[1] + kDsiActiveV] == 0x0c160036u);
+      CHECK(m.reg[kDsi[0] + kDsiTotal] == 0x0c2f014fu && m.reg[kDsi[1] + kDsiTotal] == 0x0c2f014fu);
+      CHECK(m.reg[slices::intfReg(1, kIntfHsyncCtl)] == 0x01500010u);
+      CHECK(m.reg[slices::intfReg(1, kIntfVsyncPeriod)] == 0x000fff00u);
+      CHECK(m.reg[slices::intfReg(1, kIntfVsyncWidth)] == 0x00000540u);
+      CHECK(m.reg[slices::intfReg(1, kIntfDispVStart)] == 0x000046e0u);
+      CHECK(m.reg[slices::intfReg(1, kIntfDispVEnd)] == 0x000fdcdfu);
+      const uint32_t pf = m.reg[slices::intfReg(1, kIntfProgFetch)];
+      CHECK(pf > 0x000fdcdfu && pf < 0x000fff00u);
+      // Rollback must restore 120 Hz bit-for-bit
+      CHECK(cold::restoreModeTiming(m, bk));
+      noViolations(m);
+      CHECK(m.reg[kDsi[0] + kDsiTotal] == im0.dsi.total);
+      CHECK(m.reg[slices::intfReg(1, kIntfVsyncPeriod)] == im0.intf.vsyncPeriod);
+      CHECK(m.reg[slices::intfReg(1, kIntfProgFetch)] == im0.intf.vsyncPeriod - 20u * im0.timing.htotal);
+    } else if (!same) {
+      // erhai 120 vs 90 Hz differ in pixel clock: applyModeTiming MUST refuse cleanly
+      cold::ModeBackup bk{};
+      const char *why = "";
+      CHECK(!cold::applyModeTiming(m, m1, &bk, &why));
+      CHECK(!bk.valid);
+      noViolations(m);
+    }
+  }
+}
 int main()
 {
   packets();
@@ -671,6 +730,7 @@ int main()
   offFailsUndo();
   dcsFailsUndo();
   refusals();
+  testModeTimingSwitch();
   std::printf("cold-path: %u checks, %u failures\n", gChecks, gFailures);
   return gFailures ? 1 : 0;
 }

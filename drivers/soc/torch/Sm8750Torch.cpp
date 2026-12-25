@@ -199,8 +199,8 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
     return;
   }
   if (o.lit) {
-    note("on: %u mA (4 x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
-         o.ma, o.ma / 4, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
+    note("on: %u mA (%u x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
+         o.ma, kSm8750Channels, o.ma / kSm8750Channels, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
          o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn);
     if (askedMa && askedMa != o.ma)
       note("on: %u mA asked, %u mA set (the limit is %u mA%s, 5 mA steps a channel)", askedMa, o.ma, o.ceilingMa,
@@ -291,6 +291,9 @@ bool Sm8750Torch::start(IOService *provider)
   if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kSm8750ChannelMask || maxMa != kHardMaxMa) return false;
   kSid = uint32_t(sid); kBase = uint32_t(base); kPpid = uint16_t(sid << 8 | base >> 8);
   note("start: sm8750-torch=%u (PM8550 SID %u flash %#x, PPID %#x)", gArgs.level, kSid, kBase, kPpid);
+#ifdef ERHAI_BOARD_ELDEN
+  note("EldenTorch: TB322FC mask=0x%02x %uch cap=%umA local-user-ctl", kSm8750ChannelMask, kSm8750Channels, kHardMaxMa);
+#endif
   if (gArgs.level > 2) {
     note("sm8750-torch=%u: only levels 1 and 2 exist; running 2", gArgs.level);
     gArgs.level = 2;

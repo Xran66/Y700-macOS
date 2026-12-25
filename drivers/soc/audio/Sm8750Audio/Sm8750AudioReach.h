@@ -40,7 +40,13 @@ extern "C" {
 #define AR_MOD_PCM_CNV 0x07001003u
 #define AR_MOD_PCM_ENC 0x07001004u
 #define AR_MOD_PCM_DEC 0x07001005u
+#define AR_MOD_I2S_SINK 0x0700100Au
 #define AR_MOD_TDM_SINK 0x0700100Eu
+#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
+#define AR_SPK_SINK_MOD AR_MOD_I2S_SINK
+#else
+#define AR_SPK_SINK_MOD AR_MOD_TDM_SINK
+#endif
 #define AR_MOD_MFC 0x07001015u
 #define AR_MOD_LOG 0x0700101Au
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
@@ -148,7 +154,13 @@ int ar_dsp_address(uint64_t phys, uint32_t stream_id, uint64_t *out);
 #define AR_OP_PRM_RELEASE 0x01001010u
 #define AR_OP_PRM_REQUEST_DONE 0x02001002u
 #define AR_OP_PRM_RELEASE_DONE 0x02001003u
+#define AR_CLK_SEC_MI2S_IBIT 0x102u  /* secondary MI2S internal bit clock: PRM id */
 #define AR_CLK_SEC_TDM_IBIT 0x202u   /* the secondary TDM's internal bit clock: PRM's id (the DT's index is 37 = 0x25) */
+#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
+#define AR_SPK_BIT_CLK_ID AR_CLK_SEC_MI2S_IBIT
+#else
+#define AR_SPK_BIT_CLK_ID AR_CLK_SEC_TDM_IBIT
+#endif
 #define AR_CLK_VA_CORE_MCLK 0x307u   /* PRM's VA core mclk: not what piano's VA macro names (below) */
 /* piano's VA macro (DT codec@7660000) names <q6prmcc 0x39 1> as its "mclk": DT index 57 = LPASS_CLK_ID_TX_CORE_MCLK, PRM's 0x30c
  * (the same clock the TX macro names), at twice the macro's 9.6 MHz as Ubuntu's VA macro sets it, attribute 1 ("couple no"); its

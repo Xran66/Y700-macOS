@@ -66,7 +66,7 @@ struct ErhaiTraceRing {
 
 static inline __attribute__((always_inline)) bool erhaiTraceOn(const ErhaiTraceRing *ring)
 {
-  return __builtin_expect((__atomic_load_n(&ring->on, __ATOMIC_RELAXED) & 1u) != 0, 0);
+  return ring && __builtin_expect((__atomic_load_n(&ring->on, __ATOMIC_RELAXED) & 1u) != 0, 0);
 }
 
 static __attribute__((noinline, cold)) void erhaiTraceSlow(ErhaiTraceRing *ring, uint32_t kind, uint32_t a, uint32_t b, uint32_t c)

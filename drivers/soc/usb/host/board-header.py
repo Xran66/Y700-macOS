@@ -29,7 +29,8 @@ def main():
     for name, (first, count) in taken.items():
         if first < trace + 4 and trace < first + count:
             raise SystemExit(f"trace_sdam_offset {trace:#x}..{trace + 3:#x} overlaps the {name} at {first:#x}")
-    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in usb["repeater"]["tuning"]]
+    tuning = usb["repeater"]["tuning"]
+    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in tuning] or ["    {0x00, 0x00},"]
     args.output.write_text("\n".join([
         "// SPDX-License-Identifier: BSD-2-Clause-Patent",
         "#pragma once",
@@ -41,6 +42,7 @@ def main():
         f"constexpr uint16_t traceSdamPpid = {stage0['sdam_ppid']:#x};",
         f"constexpr uint8_t traceSdamOffset = {trace:#x};",
         f"constexpr uint16_t ponLogPpids[] = {{{', '.join(f'{v:#x}' for v in mux['pon_log_ppids'])}}};",
+        f"constexpr unsigned repeaterCount = {len(tuning)};",
         "constexpr struct { uint8_t reg, value; } repeater[] = {",
         *rows, "};", "}", "",
     ]))

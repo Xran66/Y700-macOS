@@ -444,7 +444,8 @@ void reportRepeater()
   uint8_t st = 0, en = 0, fe = 0, fv = 0;
   const int a = gSpmi.repeaterApid;
   bool ok = spmiByte(a, kRepStatus, st) && spmiByte(a, kRepEnable, en) && spmiByte(a, kRepForceEn5, fe) && spmiByte(a, kRepForceVal5, fv);
-  for (const auto &setting : erhaiusb::repeater) {
+  for (unsigned ri = 0; ri < erhaiusb::repeaterCount; ++ri) {
+    const auto &setting = erhaiusb::repeater[ri];
     uint8_t value;
     if (!spmiByte(a, setting.reg, value)) { ok = false; break; }
     note("repeater tuning [%02x] = %02x (board %02x)", setting.reg, value, setting.value);

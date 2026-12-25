@@ -158,14 +158,15 @@ ClockGate surveyClocks(Load load, unsigned *loads, bool hwGatedAhb = false)
 }
 
 // ------------------------------------------------------------------------------------------------------------ the blocks
-template <class Load>
-void surveyDpu(Survey &s, Load load)
+template <class Load, class Step>
+void surveyDpu(Survey &s, Load load, Step step)
 {
   unsigned n = 0;
   auto rd = [&](uint64_t pa) {
     ++n;
     return load(pa);
   };
+  step("mdss+top");
   s.mdssVersion = rd(kMdss + kMdssHwVersion);
   s.mdssIntr = rd(kMdss + kMdssIntrStatus);
   TopRegs &t = s.top;
@@ -182,6 +183,7 @@ void surveyDpu(Survey &s, Load load)
   t.vsyncSel = rd(kMdp + kTopVsyncSel);
   t.dceSel = rd(kMdp + kTopDceSel);
   t.dpPhyIntfSel = rd(kMdp + kTopDpPhyIntfSel);
+  step("pipes");
   for (unsigned i = 0; i < kPipeCount; ++i) {
     const uint64_t b = kMdp + kPipes[i].base;
     PipeRegs &p = s.pipes[i];
@@ -210,6 +212,7 @@ void surveyDpu(Survey &s, Load load)
     p.unpack1 = rd(b + kUnpackRec1);
     p.opMode1 = rd(b + kOpModeRec1);
   }
+  step("ctls");
   for (unsigned i = 0; i < kCtlCount; ++i) {
     const uint64_t b = kMdp + kCtlBase + kCtlStride * i;
     CtlRegs &c = s.ctls[i];
@@ -233,6 +236,7 @@ void surveyDpu(Survey &s, Load load)
     c.intfMaster = rd(b + kCtlIntfMaster);
     for (unsigned k = 0; k < 4; ++k) c.dsppFlush[k] = rd(b + kCtlDspp0Flush + 4 * k);
   }
+  step("lms");
   for (unsigned i = 0; i < kLmCount; ++i) {
     const uint64_t b = kMdp + kLmBase + kLmStride * i;
     LmRegs &l = s.lms[i];
@@ -247,6 +251,7 @@ void surveyDpu(Survey &s, Load load)
       l.alpha[st] = rd(b + lmStage(st) + kLmConstAlpha);
     }
   }
+  step("dspps");
   for (unsigned i = 0; i < kDsppCount; ++i) {
     const uint64_t b = kMdp + kDsppBase + kDsppStride * i;
     for (unsigned k = 0; k < 13; ++k) s.dspps[i].pcc[k] = rd(b + kPcc + 4 * k);
@@ -259,6 +264,7 @@ void surveyDpu(Survey &s, Load load)
   }
   // The DSC cores are MDP blocks like the pipes and mixers: the gate's MDSS GDSC, MDSS AHB and MDP core clock cover all of their
   // words, the rate-control ones included.
+  step("dsc");
   for (unsigned i = 0; i < kDscCount; ++i) {
     const uint64_t b = kMdp + kDscBase + kDscStride * i;
     DscRegs &d = s.dscs[i];
@@ -274,6 +280,7 @@ void surveyDpu(Survey &s, Load load)
       for (unsigned k = 0; k < 2; ++k) d.merge4hs[e][k] = rd(b + kDscCtl[e] + kDsc4hsMerge + 4 * k);
     }
   }
+  step("intf");
   for (unsigned i = 0; i < kIntfCount; ++i) {
     if (!intfSurveyed(i)) continue;
     const uint64_t b = kMdp + kIntfBase + kIntfStride * i;
@@ -290,6 +297,7 @@ void surveyDpu(Survey &s, Load load)
     static_assert(sizeof at / sizeof at[0] == sizeof to / sizeof to[0], "INTF table");
     for (unsigned k = 0; k < sizeof at / sizeof at[0]; ++k) *to[k] = rd(b + at[k]);
   }
+  step("dsi");
   for (unsigned i = 0; i < 2; ++i) {
     // A DSI controller's registers are read only while its link clocks run (an unclocked DSI1 read hung an SM8650 under the same
     // hypervisor: UniXNU-sm8750-common PeripheralIO.h).
@@ -307,6 +315,7 @@ void surveyDpu(Survey &s, Load load)
     for (unsigned k = 0; k < sizeof at / sizeof at[0]; ++k) *to[k] = rd(b + at[k]);
     for (unsigned k = 0; k < 3; ++k) d.timing[k] = rd(b + kDsiTimingWords[k]);
   }
+  step("phy+pll");
   for (unsigned i = 0; i < 2; ++i) {
     // A DSI PHY's common and lane words need the MDSS GDSC (the PHYs are MDSS children) and the MDSS AHB clock (the PHY's "iface"
     // clock, Linux sm8750.dtsi phy@ae95000), both of which the gate just checked. No link clock is involved: Linux reads CLK_CFG0/1
@@ -323,6 +332,12 @@ void surveyDpu(Survey &s, Load load)
     for (unsigned k = 0; k < kPhyPllCount; ++k) p.pll[k] = rd(kDsiPll[i] + kPhyPllWords[k]);
   }
   s.loads += n;
+}
+
+template <class Load>
+void surveyDpu(Survey &s, Load load)
+{
+  surveyDpu(s, load, [](const char *) {});
 }
 
 template <class Load>

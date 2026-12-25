@@ -25,14 +25,34 @@
       "IOMatchCategory": "NativeRamBlock"
     }
   },
-  "vtable": {
-    "class": "NativeRamBlock",
-    "base": "IOBlockStorageDevice",
-    "base_kext": "com.apple.iokit.IOStorageFamily",
-    "slots": 326,
-    "ignore_slots": [
-      16
-    ]
-  },
+  "vtable": [
+    {
+      "class": "NativeRamBlock",
+      "base": "IOBlockStorageDevice",
+      "base_kext": "com.apple.iokit.IOStorageFamily",
+      "slots": 326,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "EldenEspDisk",
+      "base": "IOBlockStorageDevice",
+      "base_kext": "com.apple.iokit.IOStorageFamily",
+      "slots": 326,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "EldenSdhcDisk",
+      "base": "IOBlockStorageDevice",
+      "base_kext": "com.apple.iokit.IOStorageFamily",
+      "slots": 326,
+      "ignore_slots": [
+        16
+      ]
+    }
+  ],
   "copyright": "Copyright \u00a9 2026 UniXNU contributors; Copyright \u00a9 2026 Leo Zhang"
 }

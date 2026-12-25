@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Install to /Library/LaunchAgents/org.elden.boot-healthy.plist if /Library/LaunchAgents/org.erhai.boot-healthy.plist is absent. -->
+<!-- Clears macos_nvram boot_guard attempt counters once macOS reaches LoginWindow/Aqua so UEFI auto-rollback to BOOT.PREV.BIN only fires on real crashes. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.elden.boot-healthy</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/elden-ota</string>
+        <string>clear-attempts</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>LoginWindow</string>
+        <string>Aqua</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>

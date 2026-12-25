@@ -36,7 +36,7 @@ def version():
         'mac_sdk': pin['mac_sdk'],
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['sensors']
+    board = tomllib.loads((PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml').read_text())['sensors']
     state.update(json.dumps(board, sort_keys=True).encode())
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
@@ -89,7 +89,7 @@ def artifacts(output, inputs, build):
             return root
         pc['evict'](cache_root, 'rotate', key)
     shutil.rmtree(root, ignore_errors=True)
-    subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
+    subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml',
                     work / 'ErhaiSensorsBoard.h'], check=True)
     build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
     temp = work / 'install.tar.tmp'

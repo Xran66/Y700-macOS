@@ -317,7 +317,89 @@ static void testLimitHeld() {
     puts("limit hold: charging off, toFull=65535, NotChargingReason bit 24 only while online");
 }
 
+static void shortEdgeWlsPower() {
+    PbmState b{}; Sm8750ChargeContract c{}; ChargeView view{}; const uint64_t now = 1000;
+    b.value[PbmCapacity] = 6300; b.value[PbmFull] = 7015000; b.value[PbmDesign] = 7600000;
+    b.value[PbmChargeCounter] = 4400000; b.value[PbmVoltage] = 3950000; b.value[PbmCurrent] = -3056000;
+    b.value[PbmStatus] = 1; b.value[PbmPresent] = 1;
+    // Long-edge in OTG host mode (5.91V * 12mA = 0.07W), short-edge WLS fast charging (9.0V * 1.8A = 16.2W)
+    b.value[PbmUsbOnline] = 1; b.value[PbmUsbVoltage] = 5907000; b.value[PbmUsbCurrent] = 12000;
+    b.value[PbmWlsOnline] = 1; b.value[PbmWlsVoltage] = 9000000; b.value[PbmWlsCurrent] = 1800000; b.value[PbmWlsCurrentMax] = 3000000;
+    b.valid = pagani_bm_bit(PbmCapacity)|pagani_bm_bit(PbmFull)|pagani_bm_bit(PbmDesign)|pagani_bm_bit(PbmChargeCounter)|
+              pagani_bm_bit(PbmVoltage)|pagani_bm_bit(PbmCurrent)|pagani_bm_bit(PbmStatus)|pagani_bm_bit(PbmPresent)|
+              pagani_bm_bit(PbmUsbOnline)|pagani_bm_bit(PbmUsbVoltage)|pagani_bm_bit(PbmUsbCurrent)|
+              pagani_bm_bit(PbmWlsOnline)|pagani_bm_bit(PbmWlsVoltage)|pagani_bm_bit(PbmWlsCurrent)|pagani_bm_bit(PbmWlsCurrentMax);
+    PowerValues p = mapPower(b, c, view, now);
+    assert(p.valid && p.online && p.charging);
+    assert(p.systemVoltageInMv == 9000 && p.systemCurrentInMa == 1800 && p.systemPowerInMw == 16200);
+    assert(p.batteryPowerMw > 12000 && p.systemLoadMw > 3500 && p.systemLoadMw < 5000);
+    assert(p.mv == 9000 && p.ma == 3000 && p.watts == 27);
+    puts("elden dual-port WLS short-edge power telemetry PASS");
+}
+
+static void autonomousAdspDirectChargeTelemetry() {
+    const uint64_t now = 10000;
+    Sm8750ChargeContract c{};
+    ChargeView view{};
+
+    // 1. Short-edge standalone 68W PD PPS 2:1 direct-charge (Exp #89 hardware sample):
+    //    ShortPort 9.112 V / 3 mA / 200 mA max, UsbCurrentMax 5 A, pack 4.166 V * 11.898 A = +49.57 W.
+    {
+        PbmState b{};
+        auto set = [&](int field, int32_t val) { b.value[field] = val; b.valid |= pagani_bm_bit(field); };
+        set(PbmStatus, 1); set(PbmPresent, 1); set(PbmCapacity, 4400);
+        set(PbmFull, 7083000); set(PbmDesign, 7600000); set(PbmChargeCounter, 3116000);
+        set(PbmVoltage, 4166000); set(PbmCurrent, -11898000);
+        set(PbmUsbOnline, 0); set(PbmUsbAdapter, 8); set(PbmUsbCurrentMax, 5000000); set(PbmUsbInputLimit, 200000);
+        set(PbmWlsOnline, 1); set(PbmWlsVoltage, 9112000); set(PbmWlsCurrent, 3000); set(PbmWlsCurrentMax, 200000);
+        PowerValues p = mapPower(b, c, view, now);
+        assert(p.valid && p.online && p.charging);
+        assert(p.description && strcmp(p.description, "PD PPS") == 0);
+        assert(p.systemVoltageInMv == 9112);
+        assert(p.batteryPowerMw == 49567);
+        assert(p.systemPowerInMw == 49594);
+        assert(p.systemCurrentInMa == 5443);
+        assert(p.mv == 9112 && p.ma == 5443 && p.watts == 50);
+    }
+
+    // 2. Long-edge standalone 68W PD PPS 2:1 direct-charge (Exp #89 hardware sample):
+    //    VBUS 9.679 V / 12 mA, UsbCurrentMax 5 A, pack 4.212 V * 12.036 A = +50.70 W.
+    {
+        PbmState b = makeBattery(4212000, -12036000, true, 9679000, 12000, 8);
+        b.value[PbmUsbCurrentMax] = 5000000;
+        b.value[PbmUsbInputLimit] = 200000;
+        PowerValues p = mapPower(b, c, view, now);
+        assert(p.valid && p.online && p.charging);
+        assert(p.description && strcmp(p.description, "PD PPS") == 0);
+        assert(p.systemVoltageInMv == 9679);
+        assert(p.batteryPowerMw == 50696);
+        assert(p.systemPowerInMw == 50812);
+        assert(p.systemCurrentInMa == 5250);
+        assert(p.mv == 9679 && p.ma == 5250 && p.watts == 51);
+    }
+
+    // 3. Long-edge OTG host (5.91 V * 12 mA = 71 mW) + short-edge direct-charge (9.10 V * 3 mA = 27 mW):
+    //    must still select short-edge 9.10 V rather than falling back to OTG 5.91 V.
+    {
+        PbmState b{};
+        auto set = [&](int field, int32_t val) { b.value[field] = val; b.valid |= pagani_bm_bit(field); };
+        set(PbmStatus, 1); set(PbmPresent, 1); set(PbmCapacity, 4500);
+        set(PbmFull, 7083000); set(PbmDesign, 7600000); set(PbmChargeCounter, 3180000);
+        set(PbmVoltage, 4150000); set(PbmCurrent, -11000000);
+        set(PbmUsbOnline, 1); set(PbmUsbVoltage, 5910000); set(PbmUsbCurrent, 12000);
+        set(PbmWlsOnline, 1); set(PbmWlsVoltage, 9100000); set(PbmWlsCurrent, 3000); set(PbmWlsCurrentMax, 200000);
+        PowerValues p = mapPower(b, c, view, now);
+        assert(p.valid && p.online && p.charging);
+        assert(p.systemVoltageInMv == 9100);
+        assert(p.systemPowerInMw == 45677);
+        assert(p.watts == 46);
+    }
+    puts("elden autonomous ADSP 2:1 PD/PPS direct-charge telemetry PASS");
+}
+
 int main() {
+    shortEdgeWlsPower();
+    autonomousAdspDirectChargeTelemetry();
     testOffline();
     testSupervoocPump();
     testPpsPump();

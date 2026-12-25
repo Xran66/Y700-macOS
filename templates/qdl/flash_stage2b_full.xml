@@ -1,0 +1,10 @@
+<?xml version="1.0" ?>
+<!-- Full Stage 2B initial install (macOS ESP + NVRAM + ~140 GiB macOS partition sda19 from ~21 GiB disk.sparse + AVB-signed boot_a).
+     Requires prior GPT resize of sda16 (userdata) to carve sda17..sda19; NEVER touches sda1..sda15. -->
+<data>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" num_partition_sectors="262144" physical_partition_number="0" sparse="false" start_sector="86835200"/>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="macos_nvram.img" label="macos_nvram" num_partition_sectors="2048" physical_partition_number="0" sparse="false" start_sector="87097344"/>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk.sparse" label="macos" num_partition_sectors="36771835" physical_partition_number="0" sparse="true" start_sector="87099392"/>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="disk-header.sparse" label="macos" num_partition_sectors="36771835" physical_partition_number="0" sparse="true" start_sector="87099392"/>
+  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="boot-elden-esp-v0.14.0-signed.img" label="boot_a" num_partition_sectors="24576" physical_partition_number="4" sparse="false" start_sector="113318"/>
+</data>

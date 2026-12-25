@@ -1852,15 +1852,33 @@ static void testCompressedOddCursor()
 
 static void testCursorPlane()
 {
-  // 2-LM topology is not eligible for the 4-LM DMA4+DMA5 cursor plane.
+  // 2-LM source-split pair (TB322FC / elden: LM0+LM1 with LM1.OP_MODE bit 31): single DMA4 across full width, DMA5/LM2/LM3 untouched.
   {
     Rig r2(0);
-    CHECK(r2.ready() && !r2.f.cursorReady);
+    r2.hw.attachIrq();
+    CHECK(r2.ready() && r2.f.cursorReady && r2.f.cursorDefaults.singlePair);
+    const uint64_t dma4_2 = kMdp + kPipes[8].base;
+    auto lm6Src2 = [&](unsigned m) { return r2.dpu.rd(kMdp + kLmBase + kLmStride * m + lmStage(cursor::kStage) + kLmFgSrcSel); };
     FakeSurface desk(0x8d0000000ull, 2400ull * 13568);
     FakeSurface cur(0x8e0000000ull, 64ull * 256);
-    Sm8750DpuFlipRequest q = req(&desk);
-    q.cursor = curReq(&cur, 200, 300);
-    CHECK(r2.f.request(q) == kSm8750DpuFlipOff);
+    // Left half, seam-straddling, and right half (e.g. rotated 180 deg x=kHalfWidth+200) all use DMA4 in pair-global coords!
+    for (int32_t cx : {200, cursor::kHalfWidth - 36, cursor::kHalfWidth + 200}) {
+      Sm8750DpuFlipRequest q = req(&desk);
+      q.cursor = curReq(&cur, cx, 300);
+      CHECK(r2.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+      CHECK(r2.dpu.refusedStores == 0);
+      CHECK(lm6Src2(0) == cursor::kSideSource[0] && lm6Src2(1) == cursor::kSideSource[0]);
+      CHECK(lm6Src2(2) == cursor::kNoSource && lm6Src2(3) == cursor::kNoSource);
+      CHECK(r2.dpu.rd(dma4_2 + kOutXy) == ((300u << 16) | uint32_t(cx)));
+      CHECK((r2.dpu.rd(kMdp + kCtlBase + kCtlPipeActive) & (cursor::kFetchBit[0] | cursor::kFetchBit[1])) == cursor::kFetchBit[0]);
+    }
+    // Negative counterexamples: 2-LM without LM1 split-right bit (0x80000000) or 1-LM must reject.
+    Survey bad1 = r2.s;
+    bad1.lms[1].opMode = 0u;
+    CHECK(!cursor::capable(bad1, 0, nullptr));
+    Survey bad2 = r2.s;
+    bad2.ctls[0].layerActive = 0x1u;
+    CHECK(!cursor::capable(bad2, 0, nullptr));
   }
 
   // 4-LM Erhai topology: DMA4 on LM0+LM1 (left 0..1695), DMA5 on LM2+LM3 (right 1696..3391), stage 6.

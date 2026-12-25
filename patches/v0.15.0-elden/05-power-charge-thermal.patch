@@ -1,0 +1,2083 @@
+diff --git a/drivers/common/policy/Sm8750Policy/Policy.h b/drivers/common/policy/Sm8750Policy/Policy.h
+index 917802e..a78c02a 100644
+--- a/drivers/common/policy/Sm8750Policy/Policy.h
++++ b/drivers/common/policy/Sm8750Policy/Policy.h
+@@ -57,6 +57,15 @@ constexpr const char *kDisplayMessagesKey = "sm8750-display-power-messages";
+ inline bool displayEvents(bool marked, uint32_t messagesSeen) { return marked || messagesSeen > 0; }
+ // Thresholds of the power key (ErhaiButtons measures the press).
+ constexpr uint32_t kLongPressMs = 1500;
++constexpr uint32_t kSleepDeferMinMs = 500;
++constexpr uint32_t kSleepDeferMaxMs = 6000;
++inline uint32_t clampSleepDeferMs(uint32_t ms)
++{
++  if (ms == 0) return 0;
++  if (ms < kSleepDeferMinMs) return kSleepDeferMinMs;
++  if (ms > kSleepDeferMaxMs) return kSleepDeferMaxMs;
++  return ms;
++}
+ 
+ // Power Saver's GPU ceiling: the same tablet's Ubuntu power-saver profile caps the GPU devfreq at 342 MHz (erhai-power-saver
+ // tuned.conf). Sm8750Gpu applies the lowest of its ceiling slots.
+@@ -87,6 +96,7 @@ struct Inputs {
+   uint32_t wakeMask = 0;         // its "wake mask"
+   Thermal thermal = Thermal::unknown;   // Sm8750Thermal's sm8750_thermal_state (with thermalOwnsGpu, only while the slot is shared)
+   uint32_t gpuClients = 0;       // Sm8750Gpu's sm8750-gpu-ceiling-clients (0: no Sm8750Gpu seen yet, or one without the slots)
++  uint32_t sleepDeferMs = 0;     // machdep.sm8750_policy_sleep_defer (0: immediate kIOPMSleepNow; else pre-lock watchdog ms)
+ };
+ 
+ // What one set of inputs means (no history but whether the cover was ever seen open).
+@@ -137,7 +147,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
+   return v;
+ }
+ 
+-enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling };
++enum class Kind : uint8_t { root, userActive, displaySleep, deferSleep, thermalProfile, gpuCeiling };
+ struct Action {
+   Kind kind;
+   uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
+@@ -167,6 +177,7 @@ class Engine {
+   // Sm8750Gpu keeps a slot for us (seen in an input or in the slot a write went to); once seen, for the rest of the boot.
+   bool gpuOwnSlot() const { return ownSlot_; }
+   bool profileUnsupported() const { return profileUnsupported_; }
++  uint32_t deferPendingSeq() const { return deferPendingSeq_; }
+ 
+   // After any input change (and on the tick): brings what IOPMrootDomain, Sm8750Thermal and Sm8750Gpu were told in line with the
+   // inputs. Each action is sent (or, at level 1, logged) in order; then gpuDone / profileDone for the calls to other drivers.
+@@ -177,8 +188,18 @@ class Engine {
+     if (in.screen != screen_) {
+       if (in.screen == Screen::off) screenOffMs_ = nowMs;
+       else keyboardWoke_ = false;
++      if (in.screen == Screen::off) {
++        __atomic_store_n(&displaySleepReqMs_, 0ULL, __ATOMIC_RELEASE);
++        deferPendingSeq_ = 0;
++        deferDeadlineMs_ = 0;
++      }
+       screen_ = in.screen;
+     }
++    if (deferPendingSeq_ != 0 && in.screen != Screen::off && nowMs >= deferDeadlineMs_) {
++      deferPendingSeq_ = 0;
++      deferDeadlineMs_ = 0;
++      out.add(Kind::root, kSleepNow, "power key (defer watchdog timeout)");
++    }
+     const View v = view(c_, in, seenOpen_);
+     if (sm8750policy::gpuOwnSlot(in.gpuClients)) ownSlotSeen();
+     const bool allow = v.close == Close::sleep;
+@@ -255,20 +276,63 @@ class Engine {
+ 
+   // The power key's short press (ErhaiButtons's "sm8750-policy-power-key"): sleep now with the display on (or not known), a display
+   // wake with it off; without system sleep, or at level 1, or for a long press, macOS's own power key (ErhaiButtons's HID usage).
+-  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
++  static constexpr uint32_t kSleepTransitionMs = 2500;
++
++  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why, uint64_t nowMs = 0)
+   {
+     if (!c_.act) return *why = "sm8750-policy=1: decisions only", Key::passThrough;
+     if (!c_.powerKey) return *why = "sm8750-policy-powerkey=0", Key::passThrough;
+     if (heldMs >= kLongPressMs) return *why = "a long press is macOS's", Key::passThrough;
+-    if (!in.sleepOn) return *why = "no system sleep: macOS's own power key", Key::passThrough;
+     if (in.screen == Screen::off) {
++      __atomic_store_n(&displaySleepReqMs_, 0ULL, __ATOMIC_RELEASE);
++      deferPendingSeq_ = 0;
++      deferDeadlineMs_ = 0;
+       out.add(Kind::userActive, 0, "power key");
+       return *why = "the display is off: wake it", Key::wakeDisplay;
+     }
++    const uint64_t reqMs = __atomic_load_n(&displaySleepReqMs_, __ATOMIC_ACQUIRE);
++    if (!in.sleepOn && reqMs != 0ULL && nowMs >= reqMs && (nowMs - reqMs) < kSleepTransitionMs) {
++      __atomic_store_n(&displaySleepReqMs_, 0ULL, __ATOMIC_RELEASE);
++      out.add(Kind::userActive, 0, "power key (cancel pending sleep)");
++      return *why = "display sleep transition in flight: wake it instead of double-sleeping", Key::wakeDisplay;
++    }
++    if (!in.sleepOn) {
++      __atomic_store_n(&displaySleepReqMs_, nowMs ? nowMs : 1ULL, __ATOMIC_RELEASE);
++      out.add(Kind::displaySleep, 0, "power key");
++      return *why = in.screen == Screen::on ? "the display is on: sleep display now" : "display state unknown: sleep display now", Key::sleep;
++    }
++    if (deferPendingSeq_ != 0) {
++      deferPendingSeq_ = 0;
++      deferDeadlineMs_ = 0;
++      out.add(Kind::userActive, 0, "power key (cancel deferred sleep)");
++      return *why = "deferred power-key sleep in flight: cancel and keep awake", Key::wakeDisplay;
++    }
++    const uint32_t deferMs = clampSleepDeferMs(in.sleepDeferMs);
++    if (deferMs > 0) {
++      const uint32_t seq = (++deferSeq_ != 0) ? deferSeq_ : ++deferSeq_;
++      deferPendingSeq_ = seq;
++      deferDeadlineMs_ = nowMs + deferMs;
++      out.add(Kind::deferSleep, seq, "power key (pre-lock defer)");
++      return *why = in.screen == Screen::on ? "the display is on: defer sleep for pre-lock" : "display state unknown: defer sleep for pre-lock", Key::sleep;
++    }
+     out.add(Kind::root, kSleepNow, "power key");
+     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
+   }
+ 
++  // Root userspace ack once pre-lock transition to UID 0 completes (or immediately when lock-on-sleep is off / already locked).
++  bool ackDeferredSleep(uint32_t seq, Actions &out, const char **why)
++  {
++    if (seq == 0 || deferPendingSeq_ == 0 || seq != deferPendingSeq_) {
++      *why = "stale or no deferred sleep pending";
++      return false;
++    }
++    deferPendingSeq_ = 0;
++    deferDeadlineMs_ = 0;
++    out.add(Kind::root, kSleepNow, "power key (lock-ready ack)");
++    *why = "pre-lock ready: sleep now";
++    return true;
++  }
++
+   // gpio95 went high (ErhaiKeyboard's erhai-keyboard-status 0 -> 1). One display wake per display-off period.
+   bool keyboardRise(const Inputs &in, uint64_t nowMs, Actions &out, const char **why)
+   {
+@@ -299,7 +363,19 @@ class Engine {
+     if (c_.thermalOwnsGpu && !ownSlot_ && (gpuWritten_ || gpuHeld_)) return Tick::gpuShared;
+     return Tick::none;
+   }
+-  uint32_t tickMs(const Inputs &in) const { return tickWhy(in) == Tick::none ? 0 : kTickMs; }
++  uint32_t tickMs(const Inputs &in, uint64_t nowMs = 0) const
++  {
++    const uint32_t base = tickWhy(in) == Tick::none ? 0 : kTickMs;
++    if (deferPendingSeq_ != 0) {
++      uint32_t rem = 50u;
++      if (deferDeadlineMs_ > nowMs) {
++        const uint64_t diff = deferDeadlineMs_ - nowMs;
++        rem = diff > kSleepDeferMaxMs ? kSleepDeferMaxMs : (diff < 50u ? 50u : uint32_t(diff));
++      }
++      return (base == 0 || rem < base) ? rem : base;
++    }
++    return base;
++  }
+ 
+  private:
+   void ownSlotSeen()
+@@ -341,6 +417,10 @@ class Engine {
+   bool ownSlot_ = false;                        // Sm8750Gpu's slot 1 is ours (kGpuClientPolicy)
+   Screen screen_ = Screen::unknown;
+   uint64_t screenOffMs_ = 0;
++  mutable uint64_t displaySleepReqMs_ = 0;
++  uint32_t deferSeq_ = 0;
++  uint32_t deferPendingSeq_ = 0;
++  uint64_t deferDeadlineMs_ = 0;
+   bool keyboardWoke_ = false;
+ };
+ 
+diff --git a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
+index 482cca3..fff7200 100644
+--- a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
++++ b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
+@@ -160,6 +160,8 @@ int numberProperty(IOService *s, const char *key)
+ // ---------------------------------------------------------------------------------------------------------------- sysctls
+ volatile uint32_t gLidArm;
+ volatile uint32_t gLpm;                 // machdep.sm8750_policy_lpm
++volatile uint32_t gSleepDeferMs;        // machdep.sm8750_policy_sleep_defer (0=off, 500..6000 ms)
++volatile uint32_t gSleepAckSeq;         // machdep.sm8750_policy_sleep_ack (root writes seq to trigger sleep)
+ IOLock *gStatusLock;
+ char gStatus[640] = "starting\n";
+ void kickFromSysctl();
+@@ -198,7 +200,33 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ 
+ // machdep.sm8750_policy (read only) and machdep.sm8750_policy_lpm (root writes), registered at start. Filled in at run time rather
+ // than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e.
+-struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm;
++int sysctlSleepDefer(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int v = int(__atomic_load_n(&gSleepDeferMs, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oidp, &v, 0, req);
++  if (err || !req->newptr) return err;
++  if (v < 0) return EINVAL;
++  const uint32_t clamped = clampSleepDeferMs(uint32_t(v));
++  __atomic_store_n(&gSleepDeferMs, clamped, __ATOMIC_RELEASE);
++  note("power sleep defer watchdog %u ms (%s)", clamped, clamped ? "armed" : "off");
++  kickFromSysctl();
++  return 0;
++}
++
++int sysctlSleepAck(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int v = int(__atomic_load_n(&gSleepAckSeq, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oidp, &v, 0, req);
++  if (err || !req->newptr) return err;
++  if (v < 0) return EINVAL;
++  if (v > 0) {
++    __atomic_store_n(&gSleepAckSeq, uint32_t(v), __ATOMIC_RELEASE);
++    kickFromSysctl();
++  }
++  return 0;
++}
++
++struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm, gOidSleepDefer, gOidSleepAck;
+ 
+ }  // namespace
+ 
+@@ -234,7 +262,7 @@ class Sm8750Policy : public IOService {
+   bool start(IOService *provider) override;
+   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
+                                 void *param4) override;
+-  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32 };   // what woke the thread (log)
++  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32, kPowerKey = 64 };   // what woke the thread (log)
+   void kick(uint32_t bits);
+ 
+  private:
+@@ -257,6 +285,7 @@ class Sm8750Policy : public IOService {
+   Config fConfig;
+   Engine fEngine{Config()};
+   IOLock *fLock = nullptr;
++  IOLock *fEngineLock = nullptr;
+   uint32_t fPending = 0;
+   IOService *fKeyboard = nullptr, *fPowerSource = nullptr, *fGpu = nullptr;   // retained once found
+   // NativeGopDisplay (the panel's): retained once found, its messages listened to; one with sm8750-display-power-messages replaces
+@@ -273,6 +302,7 @@ class Sm8750Policy : public IOService {
+   uint32_t fWakeMask = 0;
+   // Counters.
+   uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
++  uint32_t fDisplaySleepSeq = 0;
+   Inputs fLast;
+   bool fHaveLast = false;
+   View fLastView;
+@@ -301,9 +331,10 @@ bool Sm8750Policy::start(IOService *provider)
+ {
+   if (!IOService::start(provider)) return false;
+   fLock = IOLockAlloc();
++  fEngineLock = IOLockAlloc();
+   fDisplayLock = IOLockAlloc();
+   gStatusLock = IOLockAlloc();
+-  if (!fLock || !fDisplayLock || !gStatusLock) {
++  if (!fLock || !fEngineLock || !fDisplayLock || !gStatusLock) {
+     note("FAILED: no lock");
+     return false;
+   }
+@@ -363,9 +394,15 @@ bool Sm8750Policy::start(IOService *provider)
+   fillOid(gOidLpm, "sm8750_policy_lpm", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLpm, "I",
+           "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by erhai-thermald");
+   fillOid(gOidLidArm,"sm8750_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
++  fillOid(gOidSleepDefer, "sm8750_policy_sleep_defer", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlSleepDefer, "I",
++          "Sm8750Policy: power-key pre-lock sleep defer watchdog in ms (0=off)");
++  fillOid(gOidSleepAck, "sm8750_policy_sleep_ack", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlSleepAck, "I",
++          "Sm8750Policy: ack deferred power-key sleep sequence");
+   sysctl_register_oid(&gOidLidArm);
+   sysctl_register_oid(&gOidStatus);
+   sysctl_register_oid(&gOidLpm);
++  sysctl_register_oid(&gOidSleepDefer);
++  sysctl_register_oid(&gOidSleepAck);
+   setProperty("sm8750-policy", gArgs.level, 32);
+   // The services watched: their appearance (now or later) is an event; ErhaiKeyboard, the power source and NativeGopDisplay are also
+   // listened to (each change of theirs a message: no polling).
+@@ -528,6 +565,7 @@ Inputs Sm8750Policy::gather(bool readProfiles)
+   in.displayEvents = displayEvents(marked, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE));
+   in.sleepOn = fSleepOn;
+   in.wakeMask = fWakeMask;
++  in.sleepDeferMs = __atomic_load_n(&gSleepDeferMs, __ATOMIC_ACQUIRE);
+   if (!readProfiles) return in;
+   in.lpm = __atomic_load_n(&gLpm, __ATOMIC_ACQUIRE) != 0;
+   // Sm8750Gpu's slots (published before its service is: a service found has the property, or never will).
+@@ -571,6 +609,43 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
+   return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
+ }
+ 
++static bool usbHostOrDpDockActive()
++{
++  // AppleUSBXHCI (Sm8750XhciHost) does not implement SM8750 DWC3 s2idle suspend/resume:
++  // sending kIOPMSleepNow while a USB host / DP dock is active hangs setPowerState(0) until the 32 s WDT resets.
++  // Downgrade to display-only sleep (screen already locked by elden-powerkey-sleep) while docked;
++  // unplugging restores full s2idle state=3 deep sleep automatically.
++  bool active = false;
++  if (OSDictionary *m = IOService::serviceMatching("Sm8750UsbHost")) {
++    if (IOService *s = IOService::copyMatchingService(m)) {
++      if (OSObject *o = s->copyProperty("sm8750-usbhost-role")) {
++        if (OSString *str = OSDynamicCast(OSString, o)) {
++          if (str->isEqualTo("host")) active = true;
++        }
++        o->release();
++      }
++      s->release();
++    }
++    m->release();
++  }
++  if (!active) {
++    if (OSDictionary *m = IOService::serviceMatching("Sm8750Dp")) {
++      if (IOService *s = IOService::copyMatchingService(m)) {
++        OSObject *h = s->copyProperty("HPD");
++        OSObject *a = s->copyProperty("AltMode");
++        if (OSDynamicCast(OSBoolean, h) == kOSBooleanTrue && OSDynamicCast(OSBoolean, a) == kOSBooleanTrue) {
++          active = true;
++        }
++        OSSafeReleaseNULL(h);
++        OSSafeReleaseNULL(a);
++        s->release();
++      }
++      m->release();
++    }
++  }
++  return active;
++}
++
+ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+ {
+   IOPMrootDomain *root = getPMRootDomain();
+@@ -579,6 +654,18 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+     const sm8750policy::Action &x = a.a[i];
+     switch (x.kind) {
+       case Kind::root:
++        if (x.value == kIOPMSleepNow && usbHostOrDpDockActive()) {
++          if (IOService *wrangler = fConfig.act ? copyByClass("IODisplayWrangler") : nullptr) {
++            if (OSDictionary *dict = OSDictionary::withCapacity(1)) {
++              dict->setObject("IORequestIdle", kOSBooleanTrue);
++              (void)wrangler->setProperties(dict);
++              dict->release();
++            }
++            wrangler->release();
++          }
++          note("root domain: downgraded kIOPMSleepNow to display-only sleep (USB host / DP dock active; %s)", x.why);
++          break;
++        }
+         __atomic_add_fetch(&fRootSent, 1u, __ATOMIC_RELAXED);
+         if (fConfig.act && root) root->receivePowerNotification(x.value);
+         note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
+@@ -588,6 +675,32 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+         if (fConfig.act && root) root->requestUserActive(this, x.why);
+         note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
+         break;
++      case Kind::displaySleep: {
++        IOService *wrangler = fConfig.act ? copyByClass("IODisplayWrangler") : nullptr;
++        IOReturn dr = kIOReturnNotFound;
++        if (wrangler) {
++          if (OSDictionary *dict = OSDictionary::withCapacity(1)) {
++            dict->setObject("IORequestIdle", kOSBooleanTrue);
++            dr = wrangler->setProperties(dict);
++            dict->release();
++          }
++          wrangler->release();
++        }
++        const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
++        setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
++        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
++        note("display sleep seq=%u (%s): wrangler r=0x%x", seq, x.why, unsigned(dr));
++        break;
++      }
++      case Kind::deferSleep: {
++        const uint32_t seq = x.value;
++        setProperty("sm8750-policy-power-sleep-pending", uint64_t(seq), 32);
++        setProperty("sm8750-policy-power-sleep-seq", uint64_t(seq), 32);
++        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-power-sleep-seq"));
++        note("power sleep defer seq=%u (%s)", seq, x.why);
++        if (!fromThread) kick(kPowerKey);
++        break;
++      }
+       case Kind::thermalProfile: {
+         ++fProfileCalls;
+         const Result r = fConfig.act ? call("Sm8750Thermal", "sm8750-thermal-profile", x.value) : Result::taken;
+@@ -718,7 +831,26 @@ void Sm8750Policy::run()
+         note("Sm8750Gpu publishes no sm8750-gpu-ceiling-clients (one shared slot): Power Saver's ceiling is never written over "
+              "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
+     }
++    Actions ackOut;
++    const char *ackWhy = "";
++    bool ackFired = false;
++    bool clearPendingProp = false;
++    const uint32_t ackSeq = __atomic_exchange_n(&gSleepAckSeq, 0u, __ATOMIC_ACQ_REL);
++    IOLockLock(fEngineLock);
++    const uint32_t hadPendingBefore = fEngine.deferPendingSeq();
++    if (ackSeq != 0) {
++      ackFired = fEngine.ackDeferredSleep(ackSeq, ackOut, &ackWhy);
++    }
+     const Actions a = fEngine.step(in, now);
++    if (hadPendingBefore != 0 && fEngine.deferPendingSeq() == 0) clearPendingProp = true;
++    IOLockUnlock(fEngineLock);
++    if (clearPendingProp) {
++      setProperty("sm8750-policy-power-sleep-pending", uint64_t(0), 32);
++    }
++    if (ackFired) {
++      note("power sleep ack seq=%u: %s", ackSeq, ackWhy);
++      perform(ackOut, in, true);
++    }
+     perform(a, in, true);
+     // gpio95 rising since the last turn: a display wake if the rules allow it.
+     const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
+@@ -749,7 +881,9 @@ void Sm8750Policy::run()
+     describe(in, v);
+     fLast = in;
+     fHaveLast = true;
+-    tick = fEngine.tickMs(in);
++    IOLockLock(fEngineLock);
++    tick = fEngine.tickMs(in, now);
++    IOLockUnlock(fEngineLock);
+     if (fEngine.tickWhy(in) == Engine::Tick::displayPoll && !fConfig.displayTick && !fDisplayPollLogged) {
+       fDisplayPollLogged = true;   // once a boot
+       note("keyboard wake: NativeGopDisplay sends no display-power messages (%s): its sm8750-display-power is read every %u ms while "
+@@ -769,7 +903,16 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
+     Actions out;
+     const char *why = "";
+     const uint32_t held = uint32_t(uintptr_t(param1));
+-    const Key k = fEngine.powerKey(in, held, out, &why);
++    IOLockLock(fEngineLock);
++    const uint32_t pendingBefore = fEngine.deferPendingSeq();
++    const Key k = fEngine.powerKey(in, held, out, &why, nowMs());
++    const uint32_t pendingAfter = fEngine.deferPendingSeq();
++    IOLockUnlock(fEngineLock);
++    if (pendingBefore != 0 && pendingAfter == 0) {
++      setProperty("sm8750-policy-power-sleep-pending", uint64_t(0), 32);
++      messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-power-sleep-pending"));
++      kick(kPowerKey);
++    }
+     const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
+     if (logged(n))
+       note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,
+diff --git a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
+index 7a2315b..ac4e3a4 100644
+--- a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
++++ b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
+@@ -1,3 +1,4 @@
++#include <cassert>
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Host test of Sm8750Policy's state machine (Policy.h): every combination of cover x power source x display x Low Power Mode x
+ // system sleep (absent, on without the cover-open wake, on with it) against the rules; then the sequences IOPMrootDomain,
+@@ -26,6 +27,8 @@ static std::string str(const Actions &a)
+     switch (x.kind) {
+       case Kind::root: s += std::string("root:") + rootName(x.value); break;
+       case Kind::userActive: s += "user"; break;
++      case Kind::displaySleep: s += "displaySleep"; break;
++      case Kind::deferSleep: s += "deferSleep:" + std::to_string(x.value); break;
+       case Kind::thermalProfile: s += "profile:" + std::to_string(x.value); break;
+       case Kind::gpuCeiling: s += "gpu:" + std::to_string(x.value) + (x.client ? "@" + std::to_string(x.client) : ""); break;
+     }
+@@ -108,8 +111,8 @@ static void table()
+                     Actions out;
+                     const char *why = "";
+                     const Key k = e.powerKey(in, 200, out, &why);
+-                    if (!in.sleepOn) CHECK(k == Key::passThrough && out.n == 0);
+-                    else if (screen == Screen::off) CHECK(k == Key::wakeDisplay && str(out) == "user");
++                    if (screen == Screen::off) CHECK(k == Key::wakeDisplay && str(out) == "user");
++                    else if (!in.sleepOn) CHECK(k == Key::sleep && str(out) == "displaySleep");
+                     else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
+                     Actions longPress;
+                     CHECK(e.powerKey(in, 1500, longPress, &why) == Key::passThrough && longPress.n == 0);
+@@ -740,5 +743,100 @@ int main()
+     return 1;
+   }
+   std::printf("policy_host: all %d checks passed\n", checks);
++
++  // Anti-double-sleep guard during display-sleep transition window (elden powerkey fix)
++  {
++    Config cfg{};
++    cfg.act = true;
++    cfg.powerKey = true;
++    Engine e(cfg);
++    Inputs in{};
++    in.screen = Screen::on;
++    in.sleepOn = false;
++    Actions out;
++    const char *why = "";
++    // 1st press while screen on -> displaySleep
++    assert(e.powerKey(in, 80, out, &why, 10000) == Key::sleep);
++    assert(out.n == 1 && out.a[0].kind == Kind::displaySleep);
++    // 2nd rapid press 400 ms later while WindowServer still fading out (in.screen still on) -> MUST wake, NOT double-sleep!
++    out = {};
++    assert(e.powerKey(in, 80, out, &why, 10400) == Key::wakeDisplay);
++    assert(out.n == 1 && out.a[0].kind == Kind::userActive);
++    // 3rd press after cancel -> displaySleep again
++    out = {};
++    assert(e.powerKey(in, 80, out, &why, 10900) == Key::sleep);
++    assert(out.n == 1 && out.a[0].kind == Kind::displaySleep);
++    // After 2500 ms window expires with screen still on -> normal displaySleep
++    out = {};
++    assert(e.powerKey(in, 80, out, &why, 13500) == Key::sleep);
++    assert(out.n == 1 && out.a[0].kind == Kind::displaySleep);
++    // Once display actually goes off via step(), transition guard clears and next press wakes cleanly
++    in.screen = Screen::off;
++    (void)e.step(in, 13800);
++    out = {};
++    assert(e.powerKey(in, 80, out, &why, 14000) == Key::wakeDisplay);
++    assert(out.n == 1 && out.a[0].kind == Kind::userActive);
++    (void)"powerKeyTransitionAntiDoubleSleep";
++  }
++  // Pre-lock deferred power-key sleep state machine (elden Plan A): defer -> ack, watchdog fallback, double-press cancel
++  {
++    Config cfg{};
++    cfg.act = true;
++    cfg.powerKey = true;
++    Engine e(cfg);
++    Inputs in{};
++    in.screen = Screen::on;
++    in.sleepOn = true;
++    in.sleepDeferMs = 4000;
++    Actions out;
++    const char *why = "";
++
++    // 1. Power press with defer armed -> Kind::deferSleep(1), tickMs <= 4000
++    assert(e.powerKey(in, 90, out, &why, 10000) == Key::sleep);
++    assert(str(out) == "deferSleep:1");
++    assert(e.deferPendingSeq() == 1);
++    assert(e.tickMs(in, 10000) == 4000);
++    assert(e.tickMs(in, 13000) == 1000);
++
++    // 2. Stale ack ignored, matching ack fires kIOPMSleepNow immediately
++    Actions ackOut;
++    assert(!e.ackDeferredSleep(99, ackOut, &why));
++    assert(e.deferPendingSeq() == 1);
++    assert(e.ackDeferredSleep(1, ackOut, &why));
++    assert(str(ackOut) == "root:kIOPMSleepNow");
++    assert(e.deferPendingSeq() == 0);
++    assert(e.tickMs(in, 13000) == 0);
++
++    // 3. Watchdog timeout fallback when userspace hangs
++    out = {};
++    assert(e.powerKey(in, 90, out, &why, 20000) == Key::sleep);
++    assert(str(out) == "deferSleep:2");
++    Actions early = e.step(in, 23999);
++    assert(str(early).find("kIOPMSleepNow") == std::string::npos);
++    assert(e.deferPendingSeq() == 2);
++    Actions expired = e.step(in, 24000);
++    assert(str(expired).find("root:kIOPMSleepNow") != std::string::npos);
++    assert(e.deferPendingSeq() == 0);
++
++    // 4. Rapid double-press cancels deferred sleep cleanly
++    out = {};
++    assert(e.powerKey(in, 90, out, &why, 30000) == Key::sleep);
++    assert(str(out) == "deferSleep:3");
++    out = {};
++    assert(e.powerKey(in, 90, out, &why, 30500) == Key::wakeDisplay);
++    assert(str(out) == "user");
++    assert(e.deferPendingSeq() == 0);
++    // Late ack for cancelled seq=3 must be ignored
++    ackOut = {};
++    assert(!e.ackDeferredSleep(3, ackOut, &why));
++    assert(ackOut.n == 0);
++
++    // 5. Defer disabled (0) keeps stock immediate kIOPMSleepNow
++    in.sleepDeferMs = 0;
++    out = {};
++    assert(e.powerKey(in, 90, out, &why, 40000) == Key::sleep);
++    assert(str(out) == "root:kIOPMSleepNow");
++    assert(e.deferPendingSeq() == 0);
++  }
+   return 0;
+ }
+diff --git a/drivers/soc/power/BatteryWire.h b/drivers/soc/power/BatteryWire.h
+index a413e7c..29a9c1e 100644
+--- a/drivers/soc/power/BatteryWire.h
++++ b/drivers/soc/power/BatteryWire.h
+@@ -22,7 +22,7 @@ static inline int erhai_battery_receive(PbmState *state, const uint8_t *data, ui
+         if (op == PBM_OP_NOTIFY && type == PBM_TYPE_NOTIFY && length == 16)
+             return pagani_bm_receive(state, data, length);
+         if (type == PBM_TYPE_REQUEST && length == PBM_REQUEST_BYTES) {
+-            if (op == PBM_OP_BATTERY_GET || op == PBM_OP_USB_GET)
++            if (op == PBM_OP_BATTERY_GET || op == PBM_OP_USB_GET || op == PBM_OP_WLS_GET)
+                 return pagani_bm_receive(state, data, length);
+             if ((op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET) &&
+                 state->set_in_flight && pbat_le32(data + 12) == state->flight.property)
+diff --git a/drivers/soc/power/ChargeCell.h b/drivers/soc/power/ChargeCell.h
+index 52222b5..463d9a1 100644
+--- a/drivers/soc/power/ChargeCell.h
++++ b/drivers/soc/power/ChargeCell.h
+@@ -265,7 +265,7 @@ struct Cell {
+     // It runs from plug-in, is not checked while full and restarts at each
+     // recharge. True once, when it runs out; charging then stays off until
+     // the cable is removed.
+-    static constexpr unsigned capacityMah = 12140;
++    static constexpr unsigned capacityMah = 7600;
+     static constexpr uint64_t maxChargeMs = uint64_t(capacityMah / 250 * 3600) * 1000;
+ 
+     bool chargeTime(uint64_t now) {
+diff --git a/drivers/soc/power/EldenChargeLimit.h b/drivers/soc/power/EldenChargeLimit.h
+new file mode 100644
+index 0000000..2998b3e
+--- /dev/null
++++ b/drivers/soc/power/EldenChargeLimit.h
+@@ -0,0 +1,289 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room Lenovo TB322FC (elden) charge-limit & bypass state machine over standard
++// Qualcomm BATTMGR PBM_OP_BATTERY_SET (0x31) prop=10 (BATT_CHG_CTRL_LIM, uA).
++//
++// Hard safety invariants:
++//   - NEVER touches OPlus vendor opcodes, USB SETs, or ErhaiPump (SC8547A stays permanently banned).
++//   - ONLY ever emits {opcode=0x31, property=10, value in {0, 13000000}}.
++//   - Stock FCC ceiling (13000000 uA) preserves stock ADSP StepChgJeit (10000 mA) thermal/JEITA protection.
++//   - Forces restore to 13000000 uA on stop/reboot/poweroff, PMIC-GLINK disconnect/reconnect,
++//     return to Stock mode, or emergency low SOC (<= 10.00%).
++//   - Zero writes in Stock mode when never dirtied.
++#pragma once
++#include <stdint.h>
++#include "BatteryBattmgr.h"
++#include "ChargeModel.h"
++
++namespace erhaipower {
++
++constexpr uint32_t kEldenFccStockUA = 13000000u;
++constexpr uint32_t kEldenFccHoldUA = 0u;
++constexpr uint32_t kEldenEmergencySocCenti = 1000u;   // 10.00% hard floor: always allow charging
++constexpr uint32_t kEldenDefaultHysteresisCenti = 400u; // 4.00% band (e.g., 76-80%)
++constexpr int32_t kEldenOverTempHoldCentiC = 4500;    // 45.00 C host-side secondary thermal hold (backs ADSP JEITA)
++constexpr int32_t kEldenOverTempResumeCentiC = 4200;  // 42.00 C release hysteresis
++constexpr uint64_t kEldenWriteCooldownMs = 10000u;
++constexpr uint32_t kEldenChargeWriteTag = 0x454c444eu; // "ELDN"
++
++enum class EldenChargeMode : uint8_t {
++    Stock = 0,       // Stock charging (or custom AppleSMC CHLS / erhai-charge-limit 55..99%)
++    Bypass = 1,      // Hold battery net current ~0 mA while on external power (> 10% SOC)
++    Limit80 = 2,     // 76-80% hysteresis band
++    Window4060 = 3,  // 40-60% plugged storage band
++};
++
++inline bool validEldenChargeMode(uint64_t raw) {
++    return raw <= uint64_t(EldenChargeMode::Window4060);
++}
++
++inline const char *eldenChargeModeName(EldenChargeMode mode) {
++    switch (mode) {
++    case EldenChargeMode::Stock: return "stock";
++    case EldenChargeMode::Bypass: return "bypass";
++    case EldenChargeMode::Limit80: return "limit80";
++    case EldenChargeMode::Window4060: return "window4060";
++    default: return "stock";
++    }
++}
++
++struct EldenChargeInput {
++    bool enabled = false;           // boot-arg elden-charge-ctrl=1
++    bool ready = false;             // PMIC-GLINK channel & charger PD ready
++    bool stopping = false;          // stop() / system poweroff / restart
++    bool telemetryValid = false;    // SOC & voltage valid in latest cycle
++    bool online = false;            // long-edge or short-edge external power online
++    uint32_t socCenti = 0;          // 0..10000 (hundredths of a percent)
++    int32_t tempCentiC = 2500;      // hundredths of a degree C
++    EldenChargeMode mode = EldenChargeMode::Stock;
++    unsigned smcLimit = 0;          // 0, 55..100 from AppleSMC CHLS / erhai-charge-limit
++};
++
++struct EldenChargeWrite {
++    bool valid = false;
++    uint32_t opcode = 0;
++    uint32_t property = 0;
++    uint32_t value = 0;
++};
++
++struct EldenChargeControlRequest {
++    bool hasMode = false, modeNumber = false;
++    uint64_t modeValue = 0;
++    bool hasLimit = false, limitNumber = false;
++    uint64_t limitValue = 0;
++    bool hasSuspend = false;        // Always rejected on elden (no OPlus input-suspend)
++};
++
++enum class EldenControlAnswer : uint8_t { Apply, BadArgument, NotPrivileged, Unsupported };
++
++inline EldenControlAnswer judgeEldenControls(const EldenChargeControlRequest &r, bool ctrlEnabled, bool privileged) {
++    if (!ctrlEnabled || r.hasSuspend) return EldenControlAnswer::Unsupported;
++    if (!r.hasMode && !r.hasLimit) return EldenControlAnswer::BadArgument;
++    if (!privileged) return EldenControlAnswer::NotPrivileged;
++    if (r.hasMode && (!r.modeNumber || !validEldenChargeMode(r.modeValue)))
++        return EldenControlAnswer::BadArgument;
++    if (r.hasLimit && (!r.limitNumber || r.limitValue > ChargeModel::kLimitMax ||
++                       !ChargeModel::validLimit(unsigned(r.limitValue))))
++        return EldenControlAnswer::BadArgument;
++    return EldenControlAnswer::Apply;
++}
++
++struct EldenChargeLimit {
++    bool held = false;              // Combined hold state (modeHeld || thermalHeld)
++    bool modeHeld = false;          // SOC/mode hysteresis state
++    bool thermalHeld = false;       // Thermal hysteresis state (battery >= 45.00 C)
++    bool dirty = false;             // True whenever FCC=0 was sent or may be active in ADSP
++    bool restorePending = false;    // Sticky restore request after transport reset
++    bool inFlight = false;
++    uint32_t pendingValue = kEldenFccStockUA;
++    uint32_t appliedFccUA = kEldenFccStockUA;
++    uint32_t targetFccUA = kEldenFccStockUA;
++    uint32_t effectiveLimitPct = 0;
++    uint64_t backoffUntilMs = 0;
++    uint32_t writesSent = 0;
++    uint32_t writesOk = 0;
++    uint32_t writesFailed = 0;
++    int32_t lastResult = 0;
++    EldenChargeMode lastMode = EldenChargeMode::Stock;
++
++    bool isHeld() const { return held && dirty && appliedFccUA == kEldenFccHoldUA; }
++    bool needsRestore() const { return dirty || restorePending || (inFlight && pendingValue == kEldenFccHoldUA); }
++
++    // Called on PMIC-GLINK link drop or charger PD restart.
++    // Never silently re-latches Bypass across a broken transport; arms restore if dirty.
++    void onTransportReset(bool /*newPd*/) {
++        if (inFlight && pendingValue == kEldenFccHoldUA) dirty = true;
++        inFlight = false;
++        backoffUntilMs = 0;
++        if (dirty) restorePending = true;
++        held = false;
++        modeHeld = false;
++        thermalHeld = false;
++    }
++
++    // Returns true when Bypass should be cleared back to Stock on transport reset.
++    static EldenChargeMode modeAfterTransportReset(EldenChargeMode current) {
++        return current == EldenChargeMode::Bypass ? EldenChargeMode::Stock : current;
++    }
++
++    // Host-side secondary over-temperature guard (45.00 C hold / 42.00 C release); zero effect at normal temp.
++    bool evaluateThermalHold(const EldenChargeInput &in) const {
++        if (!in.enabled || in.stopping || restorePending) return false;
++        if (!in.telemetryValid || !in.online || in.socCenti > 10000u || in.socCenti <= kEldenEmergencySocCenti)
++            return false;
++        if (in.tempCentiC >= kEldenOverTempHoldCentiC) return true;
++        if (in.tempCentiC <= kEldenOverTempResumeCentiC) return false;
++        return thermalHeld;
++    }
++
++    bool evaluateModeHold(const EldenChargeInput &in, uint32_t &outLimitPct) const {
++        outLimitPct = 0;
++        if (!in.enabled || in.stopping || restorePending) return false;
++        if (!in.telemetryValid || in.socCenti > 10000u) return false;
++        if (in.socCenti <= kEldenEmergencySocCenti) return false;
++
++        bool modeHold = false;
++        switch (in.mode) {
++        case EldenChargeMode::Bypass:
++            outLimitPct = 0;
++            modeHold = in.online;
++            break;
++        case EldenChargeMode::Limit80:
++            outLimitPct = 80u;
++            if (!in.online) modeHold = false;
++            else if (in.socCenti >= 8000u) modeHold = true;
++            else if (in.socCenti <= 7600u) modeHold = false;
++            else modeHold = modeHeld;
++            break;
++        case EldenChargeMode::Window4060:
++            outLimitPct = 60u;
++            if (!in.online) modeHold = false;
++            else if (in.socCenti >= 6000u) modeHold = true;
++            else if (in.socCenti <= 4000u) modeHold = false;
++            else modeHold = modeHeld;
++            break;
++        case EldenChargeMode::Stock:
++        default:
++            if (in.smcLimit >= ChargeModel::kLimitMin && in.smcLimit < ChargeModel::kLimitMax) {
++                outLimitPct = in.smcLimit;
++                if (!in.online) modeHold = false;
++                else {
++                    const uint32_t hi = in.smcLimit * 100u;
++                    const uint32_t lo = hi > kEldenDefaultHysteresisCenti ? hi - kEldenDefaultHysteresisCenti : 0u;
++                    if (in.socCenti >= hi) modeHold = true;
++                    else if (in.socCenti <= lo) modeHold = false;
++                    else modeHold = modeHeld;
++                }
++            }
++            break;
++        }
++        return modeHold;
++    }
++
++    // Compute desired hold state (true -> FCC=0, false -> FCC=13000000) without mutating wire state.
++    bool evaluateHold(const EldenChargeInput &in, uint32_t &outLimitPct) const {
++        return evaluateModeHold(in, outLimitPct) || evaluateThermalHold(in);
++    }
++
++    EldenChargeWrite decide(const EldenChargeInput &in, uint64_t nowMs) {
++        EldenChargeWrite w = {};
++        if (!in.enabled || !in.ready || in.mode != lastMode) {
++            if (in.mode != lastMode) {
++                // Re-evaluate fresh on mode switch; clear backoff so user clicks respond immediately.
++                backoffUntilMs = 0;
++                lastMode = in.mode;
++            }
++        }
++        if (!in.enabled || !in.ready || in.stopping) {
++            // If stopping and dirty, we MUST still emit the restore write while channel is ready!
++            if (in.enabled && in.ready && in.stopping && !inFlight && (dirty || restorePending)) {
++                return emitWrite(kEldenFccStockUA);
++            }
++            if (!in.enabled) {
++                held = false;
++                modeHeld = false;
++                thermalHeld = false;
++                targetFccUA = kEldenFccStockUA;
++                effectiveLimitPct = 0;
++            }
++            return w;
++        }
++        if (inFlight) return w;
++
++        if (restorePending) {
++            if (nowMs < backoffUntilMs) return w;
++            targetFccUA = kEldenFccStockUA;
++            held = false;
++            modeHeld = false;
++            thermalHeld = false;
++            return emitWrite(kEldenFccStockUA);
++        }
++
++        uint32_t limPct = 0;
++        const bool wantMode = evaluateModeHold(in, limPct);
++        const bool wantThermal = evaluateThermalHold(in);
++        const bool wantHold = wantMode || wantThermal;
++        effectiveLimitPct = limPct;
++        modeHeld = wantMode;
++        thermalHeld = wantThermal;
++        held = wantHold;
++        targetFccUA = wantHold ? kEldenFccHoldUA : kEldenFccStockUA;
++
++        if (wantHold) {
++            if (dirty && appliedFccUA == kEldenFccHoldUA) return w;
++            if (nowMs < backoffUntilMs) return w;
++            return emitWrite(kEldenFccHoldUA);
++        } else {
++            // Zero writes in Stock when never dirtied.
++            if (!dirty) return w;
++            if (nowMs < backoffUntilMs) return w;
++            return emitWrite(kEldenFccStockUA);
++        }
++    }
++
++    void onSendFailed(uint64_t nowMs) {
++        if (!inFlight) return;
++        inFlight = false;
++        ++writesFailed;
++        lastResult = -1;
++        backoffUntilMs = nowMs + kEldenWriteCooldownMs;
++    }
++
++    void onAck(int32_t result, uint64_t nowMs) {
++        if (!inFlight) return;
++        inFlight = false;
++        lastResult = result;
++        if (result == 0) {
++            ++writesOk;
++            appliedFccUA = pendingValue;
++            if (pendingValue == kEldenFccHoldUA) {
++                dirty = true;
++            } else {
++                dirty = false;
++                restorePending = false;
++            }
++            backoffUntilMs = 0;
++        } else {
++            ++writesFailed;
++            // Conservative: if a Hold write timed out or errored, it may still have taken effect in ADSP.
++            if (pendingValue == kEldenFccHoldUA) dirty = true;
++            backoffUntilMs = nowMs + kEldenWriteCooldownMs;
++        }
++    }
++
++private:
++    EldenChargeWrite emitWrite(uint32_t fccUA) {
++        EldenChargeWrite w = {};
++        const uint32_t safeVal = (fccUA == kEldenFccHoldUA) ? kEldenFccHoldUA : kEldenFccStockUA;
++        w.valid = true;
++        w.opcode = PBM_OP_BATTERY_SET;
++        w.property = PbmPropChargeControlLimit;
++        w.value = safeVal;
++        inFlight = true;
++        pendingValue = safeVal;
++        if (safeVal == kEldenFccHoldUA) dirty = true;
++        ++writesSent;
++        return w;
++    }
++};
++
++} // namespace erhaipower
+diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
+index 1287eca..95dc630 100644
+--- a/drivers/soc/power/ErhaiPower.cpp
++++ b/drivers/soc/power/ErhaiPower.cpp
+@@ -14,6 +14,8 @@
+ #include "PumpLink.h"
+ #include "PenLink.h"
+ #include "UsbcWake.h"
++#include "EldenChargeLimit.h"
++#include <IOKit/pwr_mgt/IOPM.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -41,6 +43,11 @@ struct Runtime {
+ };
+ static Runtime runtime;
+ static bool portEvents;
++static bool ucsiObserve;
++static uint8_t ucsiConnector = ERHAI_UCSI_CONNECTOR;
++static bool eldenChargeCtrl;
++static uint32_t eldenChargeMode;
++static IONotifier *powerNotifier;
+ // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
+ // keeps the SMC pair in one snapshot.
+ static uint64_t chargeState;
+@@ -248,6 +255,7 @@ struct Session {
+     Sm8750ChargeContract contract;
+     UsbcPanState port;
+     ChargeModel model;
++    EldenChargeLimit eldenCharge;
+ };
+ static Session session;
+ static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
+@@ -263,19 +271,28 @@ static void connector(uint64_t now);
+ static Facts facts(uint64_t now);
+ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
+     ChargeModel model = session.model;
++    EldenChargeLimit eldenCharge = session.eldenCharge;
+     // A new charger service generation cleared the firmware's own state; a
+     // rebuilt channel only lost the replies in flight.
+-    if (pd != session.pd) model.firmwareReset();
+-    else model.transportReset();
++    if (pd != session.pd) { model.firmwareReset(); eldenCharge.onTransportReset(true); }
++    else { model.transportReset(); eldenCharge.onTransportReset(false); }
++    const auto curMode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
++    const auto nextMode = EldenChargeLimit::modeAfterTransportReset(curMode);
++    if (nextMode != curMode) __atomic_store_n(&eldenChargeMode, uint32_t(nextMode), __ATOMIC_RELAXED);
+     bzero(&session, sizeof(session));
+     session.model = model;
++    session.eldenCharge = eldenCharge;
+     relinkAt = 0;
+     session.epoch = epoch; session.pd = pd; session.ready = ready;
+     erhai_battery_init(&session.battery);
+     sm8750_contract_init(&session.contract);
++#ifdef ELDEN_POWER_READONLY
++    sm8750_contract_allow_firmware_pdos(&session.contract, 0);
++#else
+     sm8750_contract_allow_firmware_pdos(&session.contract, 1);
++#endif
+     sm8750_contract_link(&session.contract, ready);
+-    session.contract.connector = ERHAI_UCSI_CONNECTOR;
++    session.contract.connector = ucsiConnector;
+     session.port.enable = ready && portEvents;
+     ++observationGeneration;
+     session.subscribe = ready; session.firstQuery = true;
+@@ -321,6 +338,10 @@ static const struct { const char *name; int id; bool signedValue; } measurements
+     {"FirmwareChargeLimitUA", PbmChargeLimit, false},
+     {"PPSStatusRaw", PbmUsbPpsStatus, false},
+     {"PPSGrantMA", PbmUsbPpsMax, false},
++    {"ShortPortOnline", PbmWlsOnline, false},
++    {"ShortPortVoltageUV", PbmWlsVoltage, false},
++    {"ShortPortCurrentUA", PbmWlsCurrent, true},
++    {"ShortPortCurrentMaxUA", PbmWlsCurrentMax, false},
+ };
+ static void clearMeasurements() {
+     for (const auto &f : measurements) runtime.service->removeProperty(f.name);
+@@ -344,6 +365,7 @@ static void connector(uint64_t now) {
+     flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
+     number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
+     number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
++    number("UCSIVersion", c.version); number("UCSIConnectors", c.cap_connectors); number("UCSIConnector", c.connector);
+     number("UCSIStatusUptimeMS", c.updated_ms, 64);
+     if (status) {
+         flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
+@@ -383,7 +405,11 @@ static void sample(uint64_t now) {
+     view.modelKnown = usbDecided;
+     view.online = m.online;
+     view.holding = m.holdSince;
++#ifdef ELDEN_POWER_READONLY
++    view.limitHeld = eldenChargeCtrl ? session.eldenCharge.isHeld() : false;
++#else
+     view.limitHeld = m.held;
++#endif
+     static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
+                   uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
+                   uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
+@@ -603,7 +629,7 @@ static void keepAwake(bool want) {
+ 
+ /* One decision per finished battery manager cycle, never with a write in
+  * flight, and only on a cycle that started after the last write ended. */
+-static void charge(uint64_t now) {
++[[maybe_unused]] static void charge(uint64_t now) {
+     Session &s = session;
+     PbmState &b = s.battery;
+     ChargeModel &m = s.model;
+@@ -633,6 +659,104 @@ static void charge(uint64_t now) {
+     telemetry(clock);
+ }
+ 
++#ifdef ELDEN_POWER_READONLY
++static void publishEldenChargeTelemetry() {
++    const EldenChargeLimit &ec = session.eldenCharge;
++    const auto mode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
++    flag("EldenChargeCtrlEnabled", eldenChargeCtrl);
++    runtime.service->setProperty("EldenChargeMode", eldenChargeModeName(mode));
++    number("EldenChargeModeCode", uint32_t(mode));
++    number("EldenChargeLimitPercent", ec.effectiveLimitPct);
++    flag("EldenChargeHeld", ec.isHeld());
++    number("EldenChargeTargetFccUA", ec.targetFccUA);
++    number("EldenChargeAppliedFccUA", ec.appliedFccUA);
++    flag("EldenChargeDirty", ec.dirty);
++    number("EldenChargeWritesSent", ec.writesSent);
++    number("EldenChargeWritesOk", ec.writesOk);
++    number("EldenChargeWritesFailed", ec.writesFailed);
++    number("EldenChargeLastResult", uint64_t(int64_t(ec.lastResult)), 64);
++}
++
++static void eldenChargeStep(uint64_t now) {
++    Session &s = session;
++    PbmState &b = s.battery;
++    EldenChargeLimit &ec = s.eldenCharge;
++    if (b.last_set_done != s.setDone) {
++        s.setDone = b.last_set_done;
++        const PbmSet &w = b.last_set;
++        if (w.tag == kEldenChargeWriteTag &&
++            w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit) {
++            ec.onAck(b.last_set_result, now);
++            IOLog("EldenChargeLimit: ack fcc=%u uA result=%d dirty=%d held=%d\n",
++                  w.value, b.last_set_result, ec.dirty ? 1 : 0, ec.isHeld() ? 1 : 0);
++            IOLockLock(runtime.lock);
++            IOLockWakeup(runtime.lock, &pdStop, false);
++            IOLockUnlock(runtime.lock);
++        }
++    }
++    if (!eldenChargeCtrl) {
++        publishEldenChargeTelemetry();
++        return;
++    }
++    if (b.queued || b.set_in_flight || s.readingPdos) {
++        publishEldenChargeTelemetry();
++        return;
++    }
++    const int32_t *v = b.value;
++    const bool hasSoc = pagani_bm_has(&b, PbmCapacity) && v[PbmCapacity] >= 0 && v[PbmCapacity] <= 10000;
++    const bool hasVolt = pagani_bm_has(&b, PbmVoltage) && v[PbmVoltage] > 0;
++    const bool usbOn = pagani_bm_has(&b, PbmUsbOnline) && v[PbmUsbOnline] != 0;
++    const bool wlsOn = pagani_bm_has(&b, PbmWlsOnline) && v[PbmWlsOnline] != 0;
++
++    EldenChargeInput in;
++    in.enabled = eldenChargeCtrl;
++    in.ready = s.ready;
++    in.stopping = __atomic_load_n(&pdStop, __ATOMIC_ACQUIRE);
++    in.telemetryValid = hasSoc && hasVolt;
++    in.online = usbOn || wlsOn;
++    in.socCenti = hasSoc ? uint32_t(v[PbmCapacity]) : 0u;
++    in.tempCentiC = pagani_bm_has(&b, PbmTemperature) ? v[PbmTemperature] : 2500;
++    in.mode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
++    in.smcLimit = chargeLimitNow();
++
++    const EldenChargeWrite w = ec.decide(in, now);
++    if (w.valid && w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit &&
++        (w.value == kEldenFccHoldUA || w.value == kEldenFccStockUA)) {
++        if (pagani_bm_set(&b, w.opcode, w.property, w.value, kEldenChargeWriteTag)) {
++            ec.onSendFailed(now);
++        } else {
++            IOLog("EldenChargeLimit: set fcc=%u uA mode=%s soc=%u online=%d stop=%d\n",
++                  w.value, eldenChargeModeName(in.mode), in.socCenti, in.online ? 1 : 0, in.stopping ? 1 : 0);
++        }
++    }
++    publishEldenChargeTelemetry();
++}
++
++static void eldenForceRestoreSync(const char *reason) {
++    __atomic_store_n(&pdStop, true, __ATOMIC_RELEASE);
++    if (!eldenChargeCtrl) return;
++    IOLog("EldenChargeLimit: forcing FCC restore to %u uA (%s)\n", kEldenFccStockUA, reason);
++    wakeWorker();
++    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
++    if (!lock) return;
++    const uint64_t limitMs = uptimeMs() + 1500;
++    IOLockLock(lock);
++    while (session.ready && session.eldenCharge.needsRestore() && uptimeMs() < limitMs) {
++        AbsoluteTime dl;
++        clock_interval_to_deadline(100, kMillisecondScale, &dl);
++        IOLockSleepDeadline(lock, &pdStop, dl, THREAD_UNINT);
++    }
++    IOLockUnlock(lock);
++}
++
++static IOReturn powerNotificationHandler(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
++    if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
++        eldenForceRestoreSync(messageType == kIOMessageSystemWillPowerOff ? "poweroff" : "restart");
++    }
++    return kIOReturnSuccess;
++}
++#endif
++
+ static void pump(uint64_t now) {
+     Session &s = session;
+     PbmState &b = s.battery;
+@@ -686,7 +810,7 @@ static void pump(uint64_t now) {
+         }
+         if (now >= relinkAt) {
+             sm8750_contract_link(&c, true);
+-            c.connector = ERHAI_UCSI_CONNECTOR;
++            c.connector = ucsiConnector;
+             ++relinks; relinkAt = 0;
+         }
+     } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
+@@ -697,6 +821,17 @@ static void pump(uint64_t now) {
+     // Decide first, so what is published is what was decided on this cycle.
+     const bool completed = b.cycles_done != s.completed;
+     s.completed = b.cycles_done;
++#ifdef ELDEN_POWER_READONLY
++    /* Strict elden power path: never emit OPlus ChargeModel SETs or ERHAI_READ_PDOS (0x10004).
++     * Standard BATTMGR 0x31 prop=10 FCC limit is strictly opt-in via elden-charge-ctrl=1. */
++    const bool verify = false;
++    eldenChargeStep(now);
++    if (completed) sample(now);
++    if (ucsiObserve && !s.readingPdos) {
++        unsigned n = sm8750_contract_next(&c, now, bytes);
++        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
++    }
++#else
+     charge(now);
+     if (completed) sample(now);
+     /* If UCSI lacks GET_PDOS, read the board's source objects between two
+@@ -715,6 +850,7 @@ static void pump(uint64_t now) {
+         unsigned n = sm8750_contract_next(&c, now, bytes);
+         if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
+     }
++#endif
+     if (!s.readingPdos && (!verify || s.attemptedPdos)) {
+         unsigned n = pagani_bm_next(&b, bytes);
+         if (n) {
+@@ -733,7 +869,7 @@ static void pump(uint64_t now) {
+  * percent, the temperature rounded to 0.1 C; no voltage, an impossible
+  * capacity or the firmware's invalid current is no reading). A changed want
+  * wakes the pump thread, outside the lock. */
+-static void feedPump(uint64_t now) {
++[[maybe_unused]] static void feedPump(uint64_t now) {
+     const PbmState &b = session.battery;
+     const int32_t *v = b.value;
+     auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
+@@ -776,7 +912,7 @@ static void publishPresence() {
+     port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
+ }
+ 
+-static void pumpPen(bool ready, uint64_t now) {
++[[maybe_unused]] static void pumpPen(bool ready, uint64_t now) {
+     IOLockLock(runtime.lock);
+     const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
+     IOLockUnlock(runtime.lock);
+@@ -832,12 +968,14 @@ static void worker(void *, wait_result_t) {
+         }
+         uint64_t now = uptimeMs();
+         if (ready) pump(now);
++#ifndef ELDEN_POWER_READONLY
+         pumpPen(ready, now);
+         feedPump(now);
++#endif
+         publishPresence();
+         IOLockLock(runtime.lock);
+         bool notifyUsbc = false;
+-        if (portEvents && runtime.epoch == session.epoch) {
++        if ((portEvents || ucsiObserve) && runtime.epoch == session.epoch) {
+             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
+             observation.generation = observationGeneration;
+             observationPD = session.pd;
+@@ -896,7 +1034,7 @@ static void worker(void *, wait_result_t) {
+                 if (c.reset_ms) c.reset_ms += slept;
+                 if (ready && c.quarantined) {
+                     sm8750_contract_link(&c, true);
+-                    c.connector = ERHAI_UCSI_CONNECTOR;
++                    c.connector = ucsiConnector;
+                 }
+                 session.refresh = 0;
+                 session.slowRefresh = 0;
+@@ -915,6 +1053,18 @@ static bool start(IOService *service) {
+     uint32_t events = 1;
+     PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
+     portEvents = events != 0;
++    uint32_t ucsiObs = 0;
++    PE_parse_boot_argn("erhai-ucsi-observe", &ucsiObs, sizeof(ucsiObs));
++    ucsiObserve = ucsiObs != 0;
++    uint32_t ucsiConn = ERHAI_UCSI_CONNECTOR;
++    PE_parse_boot_argn("erhai-ucsi-connector", &ucsiConn, sizeof(ucsiConn));
++    if (ucsiConn >= 1 && ucsiConn <= 127) ucsiConnector = (uint8_t)ucsiConn;
++    uint32_t chargeCtrlArg = 0;
++    PE_parse_boot_argn("elden-charge-ctrl", &chargeCtrlArg, sizeof(chargeCtrlArg));
++    eldenChargeCtrl = (chargeCtrlArg == 1);
++    uint32_t bootModeArg = 0;
++    PE_parse_boot_argn("elden-charge-mode", &bootModeArg, sizeof(bootModeArg));
++    eldenChargeMode = validEldenChargeMode(bootModeArg) ? bootModeArg : 0u;
+     unsigned bootLimit = 0;
+     PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
+     chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
+@@ -944,6 +1094,15 @@ static bool start(IOService *service) {
+     service->registerService();
+     if (!erhai_smc_start(service))
+         IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
++#ifdef ELDEN_POWER_READONLY
++    if (eldenChargeCtrl) {
++        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
++            powerNotifier = root->registerInterest(gIOGeneralInterest, powerNotificationHandler, service, nullptr);
++        }
++        IOLog("EldenChargeLimit: enabled (mode=%s, stock_fcc=%u uA, hold_fcc=%u uA)\n",
++              eldenChargeModeName(EldenChargeMode(eldenChargeMode)), kEldenFccStockUA, kEldenFccHoldUA);
++    }
++#endif
+     return true;
+ }
+ }
+@@ -960,11 +1119,53 @@ class ErhaiPower : public IOService {
+     OSDeclareDefaultStructors(ErhaiPower)
+ public:
+     void stop(IOService *provider) override {
++#ifdef ELDEN_POWER_READONLY
++        erhaipower::eldenForceRestoreSync("stop");
++        if (erhaipower::powerNotifier) {
++            erhaipower::powerNotifier->remove();
++            erhaipower::powerNotifier = nullptr;
++        }
++#else
+         // The worker returns to 5 V and drops its sleep assertion on its next decision.
+         __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
++#endif
+         IOService::stop(provider);
+     }
+     IOReturn setProperties(OSObject *properties) override {
++#ifdef ELDEN_POWER_READONLY
++        OSDictionary *ed = OSDynamicCast(OSDictionary, properties);
++        if (!ed) return kIOReturnBadArgument;
++        OSObject *modeObj = ed->getObject("elden-charge-mode");
++        OSObject *limObj = ed->getObject("erhai-charge-limit");
++        OSObject *suspObj = ed->getObject("erhai-input-suspend");
++        OSNumber *modeNum = OSDynamicCast(OSNumber, modeObj);
++        OSNumber *limNum = OSDynamicCast(OSNumber, limObj);
++        erhaipower::EldenChargeControlRequest req;
++        req.hasMode = modeObj != nullptr; req.modeNumber = modeNum != nullptr;
++        req.modeValue = modeNum ? modeNum->unsigned64BitValue() : 0;
++        req.hasLimit = limObj != nullptr; req.limitNumber = limNum != nullptr;
++        req.limitValue = limNum ? limNum->unsigned64BitValue() : 0;
++        req.hasSuspend = suspObj != nullptr;
++        const bool priv = callerPrivilege(current_task()) != CallerPrivilege::None;
++        switch (erhaipower::judgeEldenControls(req, erhaipower::eldenChargeCtrl, priv)) {
++        case erhaipower::EldenControlAnswer::Unsupported: return kIOReturnUnsupported;
++        case erhaipower::EldenControlAnswer::NotPrivileged: return kIOReturnNotPrivileged;
++        case erhaipower::EldenControlAnswer::BadArgument: return kIOReturnBadArgument;
++        case erhaipower::EldenControlAnswer::Apply: break;
++        }
++        if (req.hasMode) {
++            const auto nextMode = erhaipower::EldenChargeMode(req.modeValue);
++            __atomic_store_n(&erhaipower::eldenChargeMode, uint32_t(nextMode), __ATOMIC_RELAXED);
++            if (!req.hasLimit) {
++                if (nextMode == erhaipower::EldenChargeMode::Limit80) erhaipower::storeChargeLimit(80u);
++                else if (nextMode == erhaipower::EldenChargeMode::Window4060) erhaipower::storeChargeLimit(60u);
++                else if (nextMode == erhaipower::EldenChargeMode::Stock) erhaipower::storeChargeLimit(0u);
++            }
++        }
++        if (req.hasLimit) erhaipower::storeChargeLimit(unsigned(req.limitValue));
++        erhaipower::wakeWorker();
++        return kIOReturnSuccess;
++#endif
+         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+         if (!dict) return kIOReturnBadArgument;
+         OSObject *limitObj = dict->getObject("erhai-charge-limit");
+diff --git a/drivers/soc/power/PowerSource.cpp b/drivers/soc/power/PowerSource.cpp
+index 96ee023..7d761d8 100644
+--- a/drivers/soc/power/PowerSource.cpp
++++ b/drivers/soc/power/PowerSource.cpp
+@@ -161,13 +161,20 @@ public:
+         setExternalConnected(r.external);
+         setExternalChargeCapable(online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
+             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
++            || (pagani_bm_has(&b, PbmWlsCurrent) && v[PbmWlsCurrent] > 0)
++            || (pagani_bm_has(&b, PbmWlsCurrentMax) && v[PbmWlsCurrentMax] > 0)
+             || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink)));
+         setIsCharging(charging);
+         chargeReason(erhaipower::notChargingReason(p, view));
+         setAtWarnLevel(r.warn);
+         setAtCriticalLevel(r.critical);
++#ifdef ELDEN_POWER_READONLY
++        OSString *device = OSString::withCString("lenovo-battmgr");
++        OSString *manufacturer = OSString::withCString("Lenovo");
++#else
+         OSString *device = OSString::withCString("oplus-battmgr");
+         OSString *manufacturer = OSString::withCString("OnePlus");
++#endif
+         property("DeviceName", device); property("Manufacturer", manufacturer);
+         if (packSerial) property("Serial", packSerial);
+         OSSafeReleaseNULL(device); OSSafeReleaseNULL(manufacturer);
+diff --git a/drivers/soc/power/PowerSourceMap.h b/drivers/soc/power/PowerSourceMap.h
+index 9da0fc9..9483981 100644
+--- a/drivers/soc/power/PowerSourceMap.h
++++ b/drivers/soc/power/PowerSourceMap.h
+@@ -57,7 +57,9 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
+     p.valid = p.percent >= 0 && p.percent <= 100 && p.fullMah >= 4000 && p.fullMah <= 20000 &&
+         p.designMah >= 4000 && p.designMah <= 20000 && p.rawMah >= 0 &&
+         p.rawMah <= p.fullMah + p.fullMah / 20 && p.voltageMv >= 2500 && p.voltageMv <= 5000;
+-    p.online = view.modelKnown ? view.online : v[PbmUsbOnline] != 0;
++    const bool usbOnline = pagani_bm_has(&b, PbmUsbOnline) ? v[PbmUsbOnline] != 0 : v[PbmUsbOnline] != 0;
++    const bool wlsOnline = pagani_bm_has(&b, PbmWlsOnline) && v[PbmWlsOnline] != 0;
++    p.online = view.modelKnown ? view.online : (usbOnline || wlsOnline);
+     p.amperageMa = int(-int64_t(v[PbmCurrent]) / 1000);
+     p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
+     p.charging = p.online && !p.full && view.enabled && !view.limitHeld && (view.holding ||
+@@ -83,19 +85,67 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
+         p.mv = view.mv; p.ma = view.ma;
+         p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
+     } else if (p.online) {
+-        p.mv = p.contractKnown && c.mv > 0 ? c.mv : v[PbmUsbVoltage] >= 3500000 ? v[PbmUsbVoltage] / 1000 : 5000;
+-        p.ma = p.contractKnown && c.ma > 0 ? c.ma : v[PbmUsbCurrentMax] > 0 ? v[PbmUsbCurrentMax] / 1000 :
+-            v[PbmUsbInputLimit] > 0 ? v[PbmUsbInputLimit] / 1000 : 500;
+-        p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
++        const uint32_t usbInMv = (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] > 0) ? uint32_t(v[PbmUsbVoltage] / 1000) : 0;
++        const uint32_t usbInMa = (pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0) ? uint32_t(v[PbmUsbCurrent] / 1000) : 0;
++        const uint64_t usbInMw = (uint64_t(usbInMv) * usbInMa + 500ULL) / 1000ULL;
++        const uint32_t wlsInMv = (wlsOnline && pagani_bm_has(&b, PbmWlsVoltage) && v[PbmWlsVoltage] > 0) ? uint32_t(v[PbmWlsVoltage] / 1000) : 0;
++        const uint32_t wlsInMa = (wlsOnline && pagani_bm_has(&b, PbmWlsCurrent) && v[PbmWlsCurrent] > 0) ? uint32_t(v[PbmWlsCurrent] / 1000) : 0;
++        const uint64_t wlsInMw = (uint64_t(wlsInMv) * wlsInMa + 500ULL) / 1000ULL;
++        const bool wlsDirect = wlsOnline && wlsInMv >= 7500 && usbInMv < 7500;
++        const bool preferWls = wlsOnline && (wlsInMw > usbInMw || !usbOnline || wlsDirect);
++        if (preferWls) {
++            const uint32_t wlsMaxMa = (pagani_bm_has(&b, PbmWlsCurrentMax) && v[PbmWlsCurrentMax] > 0) ? uint32_t(v[PbmWlsCurrentMax] / 1000) : 0;
++            const uint32_t usbMaxMa = (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0) ? uint32_t(v[PbmUsbCurrentMax] / 1000) : 0;
++            p.mv = wlsInMv >= 3500 ? wlsInMv : 5000;
++            const uint32_t capMa = (!usbOnline && usbMaxMa > wlsMaxMa) ? usbMaxMa : wlsMaxMa;
++            p.ma = capMa > 0 ? capMa : (wlsInMa > 0 ? wlsInMa : 500);
++            p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
++            if (p.adapterKind == AdapterKind::UsbHost) { p.adapterKind = AdapterKind::UsbPd; p.description = adapterDescription(p.adapterKind); }
++        } else {
++            p.mv = p.contractKnown && c.mv > 0 ? c.mv : v[PbmUsbVoltage] >= 3500000 ? v[PbmUsbVoltage] / 1000 : 5000;
++            p.ma = p.contractKnown && c.ma > 0 ? c.ma : v[PbmUsbCurrentMax] > 0 ? v[PbmUsbCurrentMax] / 1000 :
++                v[PbmUsbInputLimit] > 0 ? v[PbmUsbInputLimit] / 1000 : 500;
++            p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
++        }
+     }
++    p.batteryPowerMw = divRoundSigned(int64_t(p.voltageMv) * int64_t(p.amperageMa), 1000);
+     if (p.online && !(view.pump && view.pumpMv && view.pumpMa)) {
+-        p.systemVoltageInMv = (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] > 0)
++        const uint32_t usbInMv = (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] > 0)
+             ? uint32_t(v[PbmUsbVoltage] / 1000) : 0;
+-        p.systemCurrentInMa = (pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
++        const uint32_t usbInMa = (pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
+             ? uint32_t(v[PbmUsbCurrent] / 1000) : 0;
+-        p.systemPowerInMw = (uint64_t(p.systemVoltageInMv) * p.systemCurrentInMa + 500ULL) / 1000ULL;
++        const uint64_t usbInMw = (uint64_t(usbInMv) * usbInMa + 500ULL) / 1000ULL;
++        const uint32_t wlsInMv = (wlsOnline && pagani_bm_has(&b, PbmWlsVoltage) && v[PbmWlsVoltage] > 0)
++            ? uint32_t(v[PbmWlsVoltage] / 1000) : 0;
++        const uint32_t wlsInMa = (wlsOnline && pagani_bm_has(&b, PbmWlsCurrent) && v[PbmWlsCurrent] > 0)
++            ? uint32_t(v[PbmWlsCurrent] / 1000) : 0;
++        const uint64_t wlsInMw = (uint64_t(wlsInMv) * wlsInMa + 500ULL) / 1000ULL;
++        const bool wlsDirect = wlsOnline && wlsInMv >= 7500 && usbInMv < 7500;
++        const bool useWlsIn = wlsOnline && (wlsInMw > usbInMw || (!usbOnline && wlsInMv >= 3500) || wlsDirect);
++        if (useWlsIn) {
++            p.systemVoltageInMv = wlsInMv;
++            p.systemCurrentInMa = wlsInMa;
++            p.systemPowerInMw = wlsInMw;
++        } else {
++            p.systemVoltageInMv = usbInMv;
++            p.systemCurrentInMa = usbInMa;
++            p.systemPowerInMw = usbInMw;
++        }
++        // Autonomous ADSP 2:1 PD/PPS direct-charge (e.g. TB322FC ~9.1-9.7 V -> ~12 A pack):
++        // firmware throttles the switching-charger path to ~3-200 mA while the internal charge
++        // pump delivers >10 W straight into the pack. Report the conservative physical lower
++        // bound (pack charging power + measured buck path) instead of ~0.1 W / 2 W.
++        if (p.systemVoltageInMv >= 7500 && p.batteryPowerMw > 10000 &&
++            p.systemPowerInMw * 2ULL < uint64_t(p.batteryPowerMw)) {
++            const uint64_t floorInMw = uint64_t(p.batteryPowerMw) + p.systemPowerInMw;
++            p.systemPowerInMw = floorInMw;
++            p.systemCurrentInMa = uint32_t((floorInMw * 1000ULL + p.systemVoltageInMv / 2) / p.systemVoltageInMv);
++            if (!view.raised && p.mv >= 7500 && p.systemCurrentInMa > p.ma) {
++                p.ma = p.systemCurrentInMa;
++                p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
++            }
++        }
+     }
+-    p.batteryPowerMw = divRoundSigned(int64_t(p.voltageMv) * int64_t(p.amperageMa), 1000);
+     const int64_t loadMw = int64_t(p.systemPowerInMw) - p.batteryPowerMw;
+     p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
+     return p;
+diff --git a/drivers/soc/power/PowerValues.h b/drivers/soc/power/PowerValues.h
+index 9108915..87cc677 100644
+--- a/drivers/soc/power/PowerValues.h
++++ b/drivers/soc/power/PowerValues.h
+@@ -147,7 +147,7 @@ inline ReserveView reserve(Reserve &r, const PowerValues &p, uint64_t now) {
+ // serial number. powerd keeps one health history per serial and the tablet has one internal pack, so the serial is a
+ // constant: it is not derived from /chosen/unique-chip-id, the device's identity, which would then appear in every
+ // battery report a user pastes. 22 characters, so powerd's Apple manufacture-date decoder (17 or 18) returns nil.
+-constexpr char kPackSerial[] = "ERHAI-BATTERY-INTERNAL";
++constexpr char kPackSerial[] = "ELDEN-BATTERY-INTERNAL";
+ static_assert(sizeof(kPackSerial) - 1 == 22, "pack serial length");
+ 
+ // Retains the last valid cycle count across transient F_SLOW timeouts/errors and ADSP transport resets.
+diff --git a/drivers/soc/power/Sm8750Power/ChargeContract.h b/drivers/soc/power/Sm8750Power/ChargeContract.h
+index 40203f8..d29c782 100644
+--- a/drivers/soc/power/Sm8750Power/ChargeContract.h
++++ b/drivers/soc/power/Sm8750Power/ChargeContract.h
+@@ -105,7 +105,7 @@ enum {
+     Sm8750ContractStatus, Sm8750ContractPdos0, Sm8750ContractPdos4,
+     Sm8750ContractVerify, Sm8750ContractAck, Sm8750ContractCommit, Sm8750ContractNotifyRead,
+     Sm8750ContractClearReset, Sm8750ContractReset, Sm8750ContractEnableBasic, Sm8750ContractEnableEvents,
+-    Sm8750ContractRejected
++    Sm8750ContractDrainOther, Sm8750ContractRejected
+ };
+ typedef struct {
+     /* Published snapshot. valid means PD sink + complete source list + decoded
+@@ -127,7 +127,7 @@ typedef struct {
+     uint8_t in_flight, linked, quarantined, stage, next_stage, wire, wanted, polls;
+     uint8_t notify_pending;          /* unknown notification; last snapshot cannot authorize more current */
+     uint8_t initialized, timeout_layer; /* 1 transport, 2 command, 3 notification, 4 reset */
+-    uint8_t connector_event, stage_connected, stage_sink, stage_pd, stage_pdos;
++    uint8_t connector_event, other_connector, ack_other, stage_connected, stage_sink, stage_pd, stage_pdos;
+     uint16_t stage_change, features;
+     uint32_t stage_flags, stage_rdo, stage_pdo[7];
+     uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
+@@ -201,6 +201,7 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract
+         }
+         case Sm8750ContractCapability: return 0x06u;
+         case Sm8750ContractStatus: case Sm8750ContractVerify: return 0x12u | con;
++        case Sm8750ContractDrainOther: return 0x12u | ((uint64_t)c->other_connector << 16);
+         case Sm8750ContractPdos0: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)3 << 32) | ((uint64_t)1 << 34);
+         case Sm8750ContractPdos4: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)4 << 24) | ((uint64_t)2 << 32) | ((uint64_t)1 << 34);
+         case Sm8750ContractAck: return c->command;
+@@ -237,10 +238,14 @@ static inline uint32_t sm8750_contract_next(Sm8750ChargeContract *c, uint64_t no
+         sm8750_contract_timeout(c, now_ms); return 0;
+     }
+     if (c->stage == Sm8750ContractIdle) {
+-        if (!c->wanted) return 0;
+-        c->wanted = 0; c->stage = c->last_error ? Sm8750ContractProbe : Sm8750ContractStatus;
+-        if (!c->version) c->stage = Sm8750ContractProbe;
+-        c->stage_pdos = 0; c->wire = 0;
++        if (c->other_connector) {
++            c->stage = Sm8750ContractDrainOther; c->wire = 0;
++        } else {
++            if (!c->wanted) return 0;
++            c->wanted = 0; c->stage = c->last_error ? Sm8750ContractProbe : Sm8750ContractStatus;
++            if (!c->version) c->stage = Sm8750ContractProbe;
++            c->stage_pdos = 0; c->wire = 0;
++        }
+     }
+     if (c->wire == 2 && now_ms < c->poll_ms) return 0;
+     opcode = c->stage == Sm8750ContractProbe || c->stage == Sm8750ContractNotifyRead || c->wire == 2 ? SM8750_CONTRACT_READ : SM8750_CONTRACT_WRITE;
+@@ -373,13 +378,21 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+         c->wire = 2; c->poll_ms = now_ms + 200; return 1;
+     }
+     payload = (cci >> 8) & 255u;
+-    /* This tablet has one connector. Never acknowledge an event for a
+-     * connector whose status/source PDOs we did not query. */
+-    if (((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
+-        sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
+-    }
+-    if (((cci >> 1) & 127u) && !c->connector_event) {
+-        c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
++    /* On multi-connector PPMs (e.g. dual-port elden), drain & ACK valid
++     * sibling connector events via DrainOther without invalidating our
++     * primary connector snapshot. Out-of-range connector IDs still fail. */
++    {
++        uint8_t cci_con = (uint8_t)((cci >> 1) & 127u);
++        if (cci_con && cci_con != c->connector) {
++            if (c->cap_connectors > 1 && cci_con <= c->cap_connectors) {
++                c->other_connector = cci_con;
++            } else {
++                sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
++            }
++        }
++        if (cci_con == c->connector && !c->connector_event) {
++            c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
++        }
+     }
+     notify_resolved = c->notify_pending;
+     c->notify_pending = 0;
+@@ -387,11 +400,15 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+         if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
+             sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
+         }
+-        if (cci & (1u << 31)) {
+-            /* A command-complete indication left to drain. Connector change
+-             * is acknowledged only after its own status has been queried. */
+-            sm8750_contract_ack_stage(c, c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle, 0);
+-        } else { c->stage = c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle; c->wire = 0; }
++        {
++            unsigned next_n = c->connector_event ? Sm8750ContractStatus :
++                              c->other_connector ? Sm8750ContractDrainOther : Sm8750ContractIdle;
++            if (cci & (1u << 31)) {
++                /* A command-complete indication left to drain. Connector change
++                 * is acknowledged only after its own status has been queried. */
++                sm8750_contract_ack_stage(c, next_n, 0);
++            } else { c->stage = (uint8_t)next_n; c->wire = 0; }
++        }
+         return 2;   /* authorization changed; no new sample or freshness timestamp */
+     }
+     if (c->stage == Sm8750ContractProbe) {
+@@ -409,7 +426,10 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+     }
+     if (c->stage == Sm8750ContractAck) {
+         if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
+-        if (c->command & ((uint64_t)1 << 16)) c->connector_event = 0;
++        if (c->command & ((uint64_t)1 << 16)) {
++            if (c->ack_other) { c->other_connector = 0; c->ack_other = 0; }
++            else c->connector_event = 0;
++        }
+         c->stage = c->next_stage; c->wire = 0;
+         if (c->stage == Sm8750ContractRejected) {
+             sm8750_contract_fail(c, c->pending_error, 1); return -1;
+@@ -446,6 +466,11 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+         c->cap_connectors = message[4] & 127u;
+         if (c->cap_connectors < c->connector) { sm8750_contract_reject(c, SM8750_CONTRACT_CAPABILITY); return 1; }
+         next = c->initialized ? Sm8750ContractStatus : Sm8750ContractEnableEvents;
++    } else if (c->stage == Sm8750ContractDrainOther) {
++        if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
++        c->ack_other = 1;
++        sm8750_contract_ack_stage(c, c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle, 1);
++        return notify_resolved ? 2 : 1;
+     } else if (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify) {
+         if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
+         flags = sm8750_contract_u32(message); rdo = sm8750_contract_u32(message + 4);
+diff --git a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
+index 7f482ec..a395220 100644
+--- a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
++++ b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
+@@ -306,4 +306,24 @@ static void asynchronousNonPd() {
+     uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
+     assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
+ }
+-int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
++static void dualConnectorDrain() {
++    Ppm p; p.connectorCount=2; for(int i=0;i<60 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
++    assert(p.c.valid && p.c.status_valid && p.c.cap_connectors==2 && p.c.last_error==SM8750_CONTRACT_OK);
++    auto gen=p.c.generation; auto seq=p.c.seq;
++    // Sibling port (connector 2) changes: must drain GET_CONNECTOR_STATUS(2) + ACK without breaking connector 1
++    uint8_t notify[24]={0}; sm8750_contract_put32(notify,SM8750_CONTRACT_OWNER);
++    sm8750_contract_put32(notify+4,1); sm8750_contract_put32(notify+8,SM8750_CONTRACT_NOTIFY);
++    p.cciConnector=2;
++    assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
++    for(int i=0;i<30 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
++    assert(p.c.stage==Sm8750ContractIdle && p.cciConnector==0 && p.c.other_connector==0);
++    assert(p.c.valid && p.c.status_valid && p.c.connected && p.c.generation==gen && p.c.seq==seq);
++    assert(p.c.last_error==SM8750_CONTRACT_OK && p.c.failures==0 && p.connectorAcks>=1);
++    // Out-of-range connector 3 (> cap_connectors=2) must still fail with SM8750_CONTRACT_CCI
++    p.cciConnector=3;
++    assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
++    assert(p.step()==-1 && p.c.last_error==SM8750_CONTRACT_CCI);
++}
++
++int main() {
++    dualConnectorDrain(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
+diff --git a/drivers/soc/power/compile.py b/drivers/soc/power/compile.py
+index 66dba9b..4480d5e 100644
+--- a/drivers/soc/power/compile.py
++++ b/drivers/soc/power/compile.py
+@@ -21,9 +21,12 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
+     f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}\n'
+     f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}\n'
+     f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}\n')
++import os
++power_defs = ['ELDEN_POWER_READONLY=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else []
+ drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
+ drivers['compile_driver']('ErhaiPower',
+     [here/'ErhaiPower.cpp', here/'AppleSMCBridge.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
+      here/'Sm8750Power/PortEvents.c'],
+     [here, here/'protocol', work, here/'Sm8750Power'],
++    defines=power_defs,
+     descriptor=here/'ErhaiPower.json')
+diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
+index f4b2352..a434def 100644
+--- a/drivers/soc/power/protocol/BatteryBattmgr.c
++++ b/drivers/soc/power/protocol/BatteryBattmgr.c
+@@ -35,7 +35,11 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+     [PbmChargeCounter] = {PBM_OP_BATTERY_GET, 14, 15, F_LAYOUT},
+     [PbmTimeToFull] = {PBM_OP_BATTERY_GET, 19, 20, F_LAYOUT},
+     [PbmTimeToEmpty] = {PBM_OP_BATTERY_GET, 20, 21, F_LAYOUT},
++#ifdef ELDEN_POWER_READONLY
++    [PbmChargeEnable] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT},
++#else
+     [PbmChargeEnable] = {PBM_OP_BATTERY_GET, 24, NA, F_LAYOUT},
++#endif
+     [PbmCycles] = {PBM_OP_BATTERY_GET, 15, 16, F_LAYOUT | F_SLOW},
+     [PbmDesign] = {PBM_OP_BATTERY_GET, 16, 17, F_LAYOUT | F_SLOW},
+     [PbmFull] = {PBM_OP_BATTERY_GET, 17, 18, F_LAYOUT | F_SLOW},
+@@ -50,12 +54,29 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+     [PbmProbe12] = {PBM_OP_BATTERY_GET, 12, 12, F_PROBE},
+     [PbmProbe13] = {PBM_OP_BATTERY_GET, 13, 13, F_PROBE},
+     [PbmChargeLimitMax] = {PBM_OP_BATTERY_GET, 11, 11, F_SLOW},
++#ifdef ELDEN_POWER_READONLY
++    [PbmAuth] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT | F_SLOW},
++    [PbmHmac] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT | F_SLOW},
++    [PbmUsbCid] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++    [PbmUsbFastType] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++    [PbmUsbPpsStatus] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++    [PbmUsbPpsMax] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++    [PbmWlsOnline] = {PBM_OP_WLS_GET, 0, 0, 0},
++    [PbmWlsVoltage] = {PBM_OP_WLS_GET, 1, 1, 0},
++    [PbmWlsCurrent] = {PBM_OP_WLS_GET, 3, 3, 0},
++    [PbmWlsCurrentMax] = {PBM_OP_WLS_GET, 8, 8, 0},
++#else
+     [PbmAuth] = {PBM_OP_BATTERY_GET, 30, NA, F_LAYOUT | F_SLOW},
+     [PbmHmac] = {PBM_OP_BATTERY_GET, 40, NA, F_LAYOUT | F_SLOW},
+     [PbmUsbCid] = {PBM_OP_USB_GET, 21, NA, F_LAYOUT},
+     [PbmUsbFastType] = {PBM_OP_USB_GET, 26, NA, F_LAYOUT},
+     [PbmUsbPpsStatus] = {PBM_OP_USB_GET, 33, NA, F_LAYOUT},
+     [PbmUsbPpsMax] = {PBM_OP_USB_GET, 36, NA, F_LAYOUT},
++    [PbmWlsOnline] = {PBM_OP_WLS_GET, NA, NA, 0},
++    [PbmWlsVoltage] = {PBM_OP_WLS_GET, NA, NA, 0},
++    [PbmWlsCurrent] = {PBM_OP_WLS_GET, NA, NA, 0},
++    [PbmWlsCurrentMax] = {PBM_OP_WLS_GET, NA, NA, 0},
++#endif
+ };
+ 
+ static void header(uint8_t *out, uint32_t type, uint32_t opcode)
+diff --git a/drivers/soc/power/protocol/BatteryBattmgr.h b/drivers/soc/power/protocol/BatteryBattmgr.h
+index 57a98f6..c29aa84 100644
+--- a/drivers/soc/power/protocol/BatteryBattmgr.h
++++ b/drivers/soc/power/protocol/BatteryBattmgr.h
+@@ -33,6 +33,7 @@ extern "C" {
+ #define PBM_OP_BATTERY_SET 0x31u
+ #define PBM_OP_USB_GET 0x32u
+ #define PBM_OP_USB_SET 0x33u
++#define PBM_OP_WLS_GET 0x34u
+ #define PBM_REQUEST_BYTES 24u
+ #define PBM_NOTIFY_REQUEST_BYTES 28u
+ #define PBM_MESSAGE_MAX 64u         /* the longest message this codec reads (answers are 24 bytes, notifications 16) */
+@@ -74,6 +75,7 @@ enum {
+     PbmTemperature, PbmChargeCounter, PbmTimeToFull, PbmTimeToEmpty, PbmChargeEnable, PbmCycles, PbmDesign, PbmFull,
+     PbmUsbOnline, PbmUsbVoltage, PbmUsbCurrent, PbmUsbCurrentMax, PbmUsbInputLimit, PbmUsbType, PbmUsbAdapter, PbmUsbRealType,
+     PbmProbe12, PbmProbe13, PbmChargeLimitMax, PbmAuth, PbmHmac, PbmUsbCid, PbmUsbFastType, PbmUsbPpsStatus, PbmUsbPpsMax,
++    PbmWlsOnline, PbmWlsVoltage, PbmWlsCurrent, PbmWlsCurrentMax,
+     PbmFields
+ };
+ 
+diff --git a/drivers/soc/power/tests/elden_charge_limit.cpp b/drivers/soc/power/tests/elden_charge_limit.cpp
+new file mode 100644
+index 0000000..d2ebe4c
+--- /dev/null
++++ b/drivers/soc/power/tests/elden_charge_limit.cpp
+@@ -0,0 +1,293 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for Lenovo TB322FC EldenChargeLimit (0x31 prop=10) state machine.
++// Build: c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I.. -I../protocol elden_charge_limit.cpp -o /tmp/test_elden_charge_limit && /tmp/test_elden_charge_limit
++#include "EldenChargeLimit.h"
++#include <assert.h>
++#include <stdio.h>
++using namespace erhaipower;
++
++static EldenChargeInput baseIn() {
++    EldenChargeInput in;
++    in.enabled = true;
++    in.ready = true;
++    in.telemetryValid = true;
++    in.online = true;
++    in.socCenti = 5000;
++    in.mode = EldenChargeMode::Stock;
++    return in;
++}
++
++static void assertWireSafe(const EldenChargeWrite &w) {
++    assert(w.valid);
++    assert(w.opcode == PBM_OP_BATTERY_SET);
++    assert(w.opcode == 0x31u);
++    assert(w.property == PbmPropChargeControlLimit);
++    assert(w.property == 10u);
++    assert(w.value == kEldenFccHoldUA || w.value == kEldenFccStockUA);
++}
++
++int main() {
++    // 1. Disabled / Stock never emits any SET writes.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.enabled = false;
++        in.mode = EldenChargeMode::Bypass;
++        assert(!ctrl.decide(in, 1000).valid);
++        assert(ctrl.writesSent == 0 && !ctrl.dirty);
++
++        in.enabled = true;
++        in.mode = EldenChargeMode::Stock;
++        in.socCenti = 9700;
++        assert(!ctrl.decide(in, 2000).valid);
++        assert(ctrl.writesSent == 0 && !ctrl.dirty && !ctrl.isHeld());
++    }
++
++    // 2. Limit80 hysteresis: >=80% holds (0 uA), 77% stays held, <=76% resumes (13000000 uA), 78% stays charging.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Limit80;
++
++        in.socCenti = 7999;
++        assert(!ctrl.decide(in, 1000).valid);
++        assert(!ctrl.isHeld());
++
++        in.socCenti = 8000;
++        auto w = ctrl.decide(in, 2000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccHoldUA);
++        ctrl.onAck(0, 2050);
++        assert(ctrl.isHeld() && ctrl.dirty && ctrl.effectiveLimitPct == 80u);
++
++        // Inside band (77%) stays held with zero extra writes
++        in.socCenti = 7700;
++        assert(!ctrl.decide(in, 3000).valid);
++        assert(ctrl.isHeld());
++
++        // Dropping to <=76% restores 13000000 uA
++        in.socCenti = 7600;
++        w = ctrl.decide(in, 4000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 4050);
++        assert(!ctrl.isHeld() && !ctrl.dirty);
++
++        // Rising back to 78% stays charging (zero writes)
++        in.socCenti = 7800;
++        assert(!ctrl.decide(in, 5000).valid);
++        assert(!ctrl.isHeld());
++    }
++
++    // 3. Window4060 hysteresis: >=60% holds, 50% stays held, <=40% resumes.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Window4060;
++
++        in.socCenti = 6000;
++        auto w = ctrl.decide(in, 1000);
++        assertWireSafe(w);
++        assert(w.value == 0u);
++        ctrl.onAck(0, 1050);
++        assert(ctrl.isHeld() && ctrl.effectiveLimitPct == 60u);
++
++        in.socCenti = 4100;
++        assert(!ctrl.decide(in, 2000).valid);
++        assert(ctrl.isHeld());
++
++        in.socCenti = 4000;
++        w = ctrl.decide(in, 3000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 3050);
++        assert(!ctrl.isHeld() && !ctrl.dirty);
++    }
++
++    // 4. Bypass mode + emergency 10% SOC floor + unplug release.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Bypass;
++        in.socCenti = 5000;
++
++        auto w = ctrl.decide(in, 1000);
++        assertWireSafe(w);
++        assert(w.value == 0u);
++        ctrl.onAck(0, 1050);
++        assert(ctrl.isHeld());
++
++        // Emergency low SOC (<= 10.00%) forces release to 13000000 uA even in Bypass!
++        in.socCenti = 1000;
++        w = ctrl.decide(in, 2000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 2050);
++        assert(!ctrl.isHeld() && !ctrl.dirty);
++
++        // Re-engage bypass at 50%, then unplug -> restores 13000000 uA
++        in.socCenti = 5000;
++        w = ctrl.decide(in, 3000);
++        assert(w.valid && w.value == 0u);
++        ctrl.onAck(0, 3050);
++        in.online = false;
++        w = ctrl.decide(in, 4000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 4050);
++        assert(!ctrl.dirty);
++    }
++
++    // 5. Native AppleSMC CHLS / erhai-charge-limit (e.g. 85%) works in Stock mode.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Stock;
++        in.smcLimit = 85;
++        in.socCenti = 8500;
++        auto w = ctrl.decide(in, 1000);
++        assertWireSafe(w);
++        assert(w.value == 0u);
++        ctrl.onAck(0, 1050);
++        assert(ctrl.isHeld() && ctrl.effectiveLimitPct == 85u);
++
++        in.socCenti = 8100; // 85 - 4 = 81
++        w = ctrl.decide(in, 2000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 2050);
++        assert(!ctrl.isHeld() && !ctrl.dirty);
++    }
++
++    // 6. Stop / Reboot / Poweroff forces restore to 13000000 uA even while SOC=95% in Bypass.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Bypass;
++        in.socCenti = 9500;
++        auto w = ctrl.decide(in, 1000);
++        assert(w.valid && w.value == 0u);
++        ctrl.onAck(0, 1050);
++        assert(ctrl.needsRestore());
++
++        in.stopping = true;
++        w = ctrl.decide(in, 2000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 2020);
++        assert(!ctrl.needsRestore() && !ctrl.dirty);
++    }
++
++    // 7. PMIC-GLINK disconnect/reconnect clears Bypass->Stock and forces 13000000 uA restore.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Bypass;
++        in.socCenti = 9000;
++        auto w = ctrl.decide(in, 1000);
++        assert(w.valid && w.value == 0u);
++        // Simulate transport drop while SET=0 is in flight!
++        ctrl.onTransportReset(false);
++        in.mode = EldenChargeLimit::modeAfterTransportReset(in.mode);
++        assert(in.mode == EldenChargeMode::Stock);
++        assert(ctrl.needsRestore() && ctrl.restorePending);
++
++        // Link comes back up -> MUST emit 13000000 uA immediately
++        w = ctrl.decide(in, 2000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 2050);
++        assert(!ctrl.needsRestore() && !ctrl.restorePending && !ctrl.dirty);
++    }
++
++    // 8. Error / timeout backoff prevents tight-looping GLINK.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Limit80;
++        in.socCenti = 8500;
++        auto w = ctrl.decide(in, 1000);
++        assert(w.valid && w.value == 0u);
++        ctrl.onAck(-60, 3500); // timeout
++        assert(ctrl.writesFailed == 1 && ctrl.dirty);
++        assert(!ctrl.decide(in, 5000).valid); // inside 10s cooldown
++        w = ctrl.decide(in, 13600);           // past cooldown -> retries
++        assertWireSafe(w);
++    }
++
++    // 9. Control privilege & input-suspend rejection.
++    {
++        EldenChargeControlRequest r;
++        r.hasMode = r.modeNumber = true; r.modeValue = 2;
++        assert(judgeEldenControls(r, false, true) == EldenControlAnswer::Unsupported);
++        assert(judgeEldenControls(r, true, false) == EldenControlAnswer::NotPrivileged);
++        assert(judgeEldenControls(r, true, true) == EldenControlAnswer::Apply);
++        r.modeValue = 9;
++        assert(judgeEldenControls(r, true, true) == EldenControlAnswer::BadArgument);
++        r.modeValue = 2; r.hasSuspend = true;
++        assert(judgeEldenControls(r, true, true) == EldenControlAnswer::Unsupported);
++    }
++
++    // 10. Over-temperature secondary protection (45.00 C hold / 42.00 C hysteresis release) + emergency SOC override.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Stock;
++        in.socCenti = 5000;
++        in.tempCentiC = 4499;
++        assert(!ctrl.decide(in, 1000).valid && !ctrl.thermalHeld);
++
++        // Hits 45.00 C while plugged -> emits FCC=0 hold
++        in.tempCentiC = 4500;
++        auto w = ctrl.decide(in, 2000);
++        assertWireSafe(w);
++        assert(w.value == 0u);
++        ctrl.onAck(0, 2050);
++        assert(ctrl.isHeld() && ctrl.thermalHeld);
++
++        // 43.50 C inside hysteresis band -> stays held
++        in.tempCentiC = 4350;
++        assert(!ctrl.decide(in, 3000).valid && ctrl.isHeld() && ctrl.thermalHeld);
++
++        // Cools to 42.00 C -> restores 13000000 uA
++        in.tempCentiC = 4200;
++        w = ctrl.decide(in, 4000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 4050);
++        assert(!ctrl.isHeld() && !ctrl.thermalHeld && !ctrl.dirty);
++
++        // Limit80 at 78% (inside SOC hysteresis band) heated to 46 C then cooled to 41 C must release cleanly!
++        in.mode = EldenChargeMode::Limit80;
++        in.socCenti = 7800;
++        in.tempCentiC = 4600;
++        w = ctrl.decide(in, 5000);
++        assertWireSafe(w);
++        assert(w.value == 0u);
++        ctrl.onAck(0, 5050);
++        assert(ctrl.thermalHeld);
++
++        in.tempCentiC = 4100;
++        w = ctrl.decide(in, 6000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 6050);
++        assert(!ctrl.isHeld() && !ctrl.thermalHeld);
++
++        // Emergency low SOC (<= 10%) overrides thermal hold back to ADSP JEITA
++        in.tempCentiC = 4700;
++        in.socCenti = 5000;
++        w = ctrl.decide(in, 7000);
++        assert(w.valid && w.value == 0u);
++        ctrl.onAck(0, 7050);
++        in.socCenti = 1000;
++        w = ctrl.decide(in, 8000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 8050);
++        assert(!ctrl.isHeld() && !ctrl.thermalHeld);
++    }
++
++    printf("PASS: all 10 EldenChargeLimit host unit test suites passed!\n");
++    return 0;
++}
+diff --git a/drivers/soc/power/tests/reserve.cpp b/drivers/soc/power/tests/reserve.cpp
+index 942c499..51a505c 100644
+--- a/drivers/soc/power/tests/reserve.cpp
++++ b/drivers/soc/power/tests/reserve.cpp
+@@ -130,11 +130,11 @@ static void usbHvcMenu() {
+ 
+ static void packSerialAndCycles() {
+     // A constant, the same on every tablet: no device identity in a report users paste.
+-    assert(strcmp(kPackSerial, "ERHAI-BATTERY-INTERNAL") == 0);
++    assert(strcmp(kPackSerial, "ELDEN-BATTERY-INTERNAL") == 0);
+     // Non-empty, as powerd requires, and neither 17 nor 18 characters: no Apple manufacture date decoded from it.
+     assert(strlen(kPackSerial) == 22);
+     assert(strlen(kPackSerial) != 17 && strlen(kPackSerial) != 18);
+-    assert(strncmp(kPackSerial, "ERHAI-", 6) == 0);
++    assert(strncmp(kPackSerial, "ELDEN-", 6) == 0);
+ 
+     PackCycles c;
+     assert(!c.known && c.count == 0);
+diff --git a/drivers/soc/power/tests/telemetry.cpp b/drivers/soc/power/tests/telemetry.cpp
+index 750618d..83c70f2 100644
+--- a/drivers/soc/power/tests/telemetry.cpp
++++ b/drivers/soc/power/tests/telemetry.cpp
+@@ -317,7 +317,89 @@ static void testLimitHeld() {
+     puts("limit hold: charging off, toFull=65535, NotChargingReason bit 24 only while online");
+ }
+ 
++static void shortEdgeWlsPower() {
++    PbmState b{}; Sm8750ChargeContract c{}; ChargeView view{}; const uint64_t now = 1000;
++    b.value[PbmCapacity] = 6300; b.value[PbmFull] = 7015000; b.value[PbmDesign] = 7600000;
++    b.value[PbmChargeCounter] = 4400000; b.value[PbmVoltage] = 3950000; b.value[PbmCurrent] = -3056000;
++    b.value[PbmStatus] = 1; b.value[PbmPresent] = 1;
++    // Long-edge in OTG host mode (5.91V * 12mA = 0.07W), short-edge WLS fast charging (9.0V * 1.8A = 16.2W)
++    b.value[PbmUsbOnline] = 1; b.value[PbmUsbVoltage] = 5907000; b.value[PbmUsbCurrent] = 12000;
++    b.value[PbmWlsOnline] = 1; b.value[PbmWlsVoltage] = 9000000; b.value[PbmWlsCurrent] = 1800000; b.value[PbmWlsCurrentMax] = 3000000;
++    b.valid = pagani_bm_bit(PbmCapacity)|pagani_bm_bit(PbmFull)|pagani_bm_bit(PbmDesign)|pagani_bm_bit(PbmChargeCounter)|
++              pagani_bm_bit(PbmVoltage)|pagani_bm_bit(PbmCurrent)|pagani_bm_bit(PbmStatus)|pagani_bm_bit(PbmPresent)|
++              pagani_bm_bit(PbmUsbOnline)|pagani_bm_bit(PbmUsbVoltage)|pagani_bm_bit(PbmUsbCurrent)|
++              pagani_bm_bit(PbmWlsOnline)|pagani_bm_bit(PbmWlsVoltage)|pagani_bm_bit(PbmWlsCurrent)|pagani_bm_bit(PbmWlsCurrentMax);
++    PowerValues p = mapPower(b, c, view, now);
++    assert(p.valid && p.online && p.charging);
++    assert(p.systemVoltageInMv == 9000 && p.systemCurrentInMa == 1800 && p.systemPowerInMw == 16200);
++    assert(p.batteryPowerMw > 12000 && p.systemLoadMw > 3500 && p.systemLoadMw < 5000);
++    assert(p.mv == 9000 && p.ma == 3000 && p.watts == 27);
++    puts("elden dual-port WLS short-edge power telemetry PASS");
++}
++
++static void autonomousAdspDirectChargeTelemetry() {
++    const uint64_t now = 10000;
++    Sm8750ChargeContract c{};
++    ChargeView view{};
++
++    // 1. Short-edge standalone 68W PD PPS 2:1 direct-charge (Exp #89 hardware sample):
++    //    ShortPort 9.112 V / 3 mA / 200 mA max, UsbCurrentMax 5 A, pack 4.166 V * 11.898 A = +49.57 W.
++    {
++        PbmState b{};
++        auto set = [&](int field, int32_t val) { b.value[field] = val; b.valid |= pagani_bm_bit(field); };
++        set(PbmStatus, 1); set(PbmPresent, 1); set(PbmCapacity, 4400);
++        set(PbmFull, 7083000); set(PbmDesign, 7600000); set(PbmChargeCounter, 3116000);
++        set(PbmVoltage, 4166000); set(PbmCurrent, -11898000);
++        set(PbmUsbOnline, 0); set(PbmUsbAdapter, 8); set(PbmUsbCurrentMax, 5000000); set(PbmUsbInputLimit, 200000);
++        set(PbmWlsOnline, 1); set(PbmWlsVoltage, 9112000); set(PbmWlsCurrent, 3000); set(PbmWlsCurrentMax, 200000);
++        PowerValues p = mapPower(b, c, view, now);
++        assert(p.valid && p.online && p.charging);
++        assert(p.description && strcmp(p.description, "PD PPS") == 0);
++        assert(p.systemVoltageInMv == 9112);
++        assert(p.batteryPowerMw == 49567);
++        assert(p.systemPowerInMw == 49594);
++        assert(p.systemCurrentInMa == 5443);
++        assert(p.mv == 9112 && p.ma == 5443 && p.watts == 50);
++    }
++
++    // 2. Long-edge standalone 68W PD PPS 2:1 direct-charge (Exp #89 hardware sample):
++    //    VBUS 9.679 V / 12 mA, UsbCurrentMax 5 A, pack 4.212 V * 12.036 A = +50.70 W.
++    {
++        PbmState b = makeBattery(4212000, -12036000, true, 9679000, 12000, 8);
++        b.value[PbmUsbCurrentMax] = 5000000;
++        b.value[PbmUsbInputLimit] = 200000;
++        PowerValues p = mapPower(b, c, view, now);
++        assert(p.valid && p.online && p.charging);
++        assert(p.description && strcmp(p.description, "PD PPS") == 0);
++        assert(p.systemVoltageInMv == 9679);
++        assert(p.batteryPowerMw == 50696);
++        assert(p.systemPowerInMw == 50812);
++        assert(p.systemCurrentInMa == 5250);
++        assert(p.mv == 9679 && p.ma == 5250 && p.watts == 51);
++    }
++
++    // 3. Long-edge OTG host (5.91 V * 12 mA = 71 mW) + short-edge direct-charge (9.10 V * 3 mA = 27 mW):
++    //    must still select short-edge 9.10 V rather than falling back to OTG 5.91 V.
++    {
++        PbmState b{};
++        auto set = [&](int field, int32_t val) { b.value[field] = val; b.valid |= pagani_bm_bit(field); };
++        set(PbmStatus, 1); set(PbmPresent, 1); set(PbmCapacity, 4500);
++        set(PbmFull, 7083000); set(PbmDesign, 7600000); set(PbmChargeCounter, 3180000);
++        set(PbmVoltage, 4150000); set(PbmCurrent, -11000000);
++        set(PbmUsbOnline, 1); set(PbmUsbVoltage, 5910000); set(PbmUsbCurrent, 12000);
++        set(PbmWlsOnline, 1); set(PbmWlsVoltage, 9100000); set(PbmWlsCurrent, 3000); set(PbmWlsCurrentMax, 200000);
++        PowerValues p = mapPower(b, c, view, now);
++        assert(p.valid && p.online && p.charging);
++        assert(p.systemVoltageInMv == 9100);
++        assert(p.systemPowerInMw == 45677);
++        assert(p.watts == 46);
++    }
++    puts("elden autonomous ADSP 2:1 PD/PPS direct-charge telemetry PASS");
++}
++
+ int main() {
++    shortEdgeWlsPower();
++    autonomousAdspDirectChargeTelemetry();
+     testOffline();
+     testSupervoocPump();
+     testPpsPump();
+diff --git a/drivers/soc/power/tests/wire.c b/drivers/soc/power/tests/wire.c
+index d67be22..b40a54e 100644
+--- a/drivers/soc/power/tests/wire.c
++++ b/drivers/soc/power/tests/wire.c
+@@ -54,5 +54,22 @@ int main(void)
+     pbat_put32(r+524, 12); pbat_put32(r+20, 0);
+     assert(erhai_source_pdos(r, 528, pdos) == 0);
+     puts("PASS board frame validation, scalar and SET correlation, OPLUS source PDOs");
++
++    /* WLS GET (0x34) short-edge reply must pass wire filter without incrementing ignored */
++    {
++        PbmState wb;
++        erhai_battery_init(&wb);
++        wb.cursor = PbmWlsOnline;
++        wb.in_flight = 1;
++        uint8_t wr[PBM_REQUEST_BYTES] = {0};
++        pbat_put32(wr, PBM_OWNER);
++        pbat_put32(wr + 4, PBM_TYPE_REQUEST);
++        pbat_put32(wr + 8, PBM_OP_WLS_GET);
++        pbat_put32(wr + 12, 0);
++        pbat_put32(wr + 16, 1);
++        pbat_put32(wr + 20, 0);
++        assert(erhai_battery_receive(&wb, wr, sizeof wr) == PbmAnswer);
++        assert(wb.ignored == 0 && wb.value[PbmWlsOnline] == 1);
++    }
+     return 0;
+ }
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
+index ff1055d..300909e 100644
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
+@@ -57,7 +57,7 @@ uint32_t sl_contents(const SspPack *pack)
+ {
+     uint32_t bits = 0;
+     if (ssp_find(pack, "/vendor/etc/sensors/sns_reg_config") >= 0) bits |= SL_HAS_REG_CONFIG;
+-    if (ssp_find(pack, "/odm/etc/sensor/config/json_list") >= 0) bits |= SL_HAS_JSON_LIST;
++    if (ssp_find(pack, "/odm/etc/sensor/config/json_list") >= 0 || ssp_find(pack, "/vendor/etc/sensors/config/json.lst") >= 0) bits |= SL_HAS_JSON_LIST;
+     if (has_prefix(pack, "/mnt/vendor/persist/sensors/registry/registry/")) bits |= SL_HAS_REGISTRY;
+     if (ssp_find(pack, "/sys/devices/soc0/soc_id") >= 0) bits |= SL_HAS_SOC0;
+     return bits;
+diff --git a/drivers/soc/thermal/ErhaiThermalBoard.h b/drivers/soc/thermal/ErhaiThermalBoard.h
+index 5b42ea5..b36294a 100644
+--- a/drivers/soc/thermal/ErhaiThermalBoard.h
++++ b/drivers/soc/thermal/ErhaiThermalBoard.h
+@@ -16,8 +16,9 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
+ //  XO: passive 88/8 C on both clusters and the GPU from state 5, 90/10 C on both clusters, hot 100 C, poll 5 s
+ //  (sm8750-erhai.dts 768-822, the stock sys-therm-0 zone).
+ struct Trip { int milliC, hystMilliC; };
+-constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};
+-constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};
++// Adapted for 8.8-inch Lenovo Legion Y700 Gen 4 (TB322FC / elden): 13.2-inch erhai 118C passive lets die hit HW reset.
++constexpr Trip tsensHot{110000, 5000}, cpuPassive{85000, 5000}, gpuPassive{85000, 5000};
++constexpr Trip xoPassive0{52000, 4000}, xoPassive1{56000, 4000}, xoHot{75000, 0};
+ constexpr int criticalMilliC = 125000;
+ // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
+ constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;

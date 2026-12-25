@@ -94,6 +94,9 @@ struct PartitionRange {
 static PartitionRange gAllowedData;
 // The macos_nvram partition (the boot guard counters), found with it; zero without one.
 static PartitionRange gAllowedNvram;
+static PartitionRange gAllowedEsp;
+static constexpr uint64_t kEldenEspMinSafeLba = 6000000ULL;
+extern "C" int native_ufs_esp_rw_active (void);
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
 static uint64_t gStoreUnmapFloor;
@@ -127,7 +130,8 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
       const bool store = storeMode () == 2 && gAllowedData.contains (lba, blocks) && lba >= gStoreRegionFirst &&
                          lba - gStoreRegionFirst < gStoreRegionBlocks &&
                          blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst);
-      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || (!store && !gAllowedNvram.contains (lba, blocks)))
+      const bool espOk = gAllowedEsp.contains (lba, blocks) && lba >= kEldenEspMinSafeLba && native_ufs_esp_rw_active ();
+      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || (!store && !gAllowedNvram.contains (lba, blocks) && !espOk))
         return kIOReturnNotWritable;
     }
 #else
@@ -692,7 +696,8 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   return kIOReturnNotWritable;
 #else
   if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
-      (!gAllowedData.contains (lba, blocks) && !gAllowedNvram.contains (lba, blocks))) {
+      (!gAllowedData.contains (lba, blocks) && !gAllowedNvram.contains (lba, blocks) &&
+       !(gAllowedEsp.contains (lba, blocks) && lba >= kEldenEspMinSafeLba && native_ufs_esp_rw_active ()))) {
     return kIOReturnBadArgument;
   }
   bool pooled;

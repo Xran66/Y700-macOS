@@ -738,6 +738,9 @@ Options bringupOptions(unsigned level, bool haveAddress)
   o.setup.operBaud = kOperBaud;
   o.setup.peri = true;
   o.setup.resetFirst = true;
+#ifdef ELDEN_BT_WCN7861
+  o.setup.wcn7861 = true;
+#endif
   o.setup.ibs = 0;     // in-band sleep is no byte protocol the Apple H4 client speaks
   o.setup.deepSleep = 0;
   o.setup.address = haveAddress ? gAddress : nullptr;
@@ -1020,6 +1023,14 @@ void Sm8750Bluetooth::transportResult()
 {
   if (!fBootError) {
     const bool freshBringup = (gB.port.raw != gStream);
+    gB.port.rawH4Type = 0;
+    gB.port.rawH4HdrNeed = 0;
+    gB.port.rawH4HdrGot = 0;
+    gB.port.rawH4BodyNeed = 0;
+    gB.port.pendingWakeAck = false;
+#ifdef ELDEN_BT_WCN7861
+    gB.port.capturePeri = true;
+#endif
     gB.port.raw = gStream;
     gB.port.rawCap = sizeof gStream;
     // Reset shim/stream state only on a fresh bring-up so a repeated healthy power query keeps live LE handles intact.
@@ -1039,7 +1050,7 @@ void Sm8750Bluetooth::transportResult()
   setProperty("sm8750-bt-irq-active", fUartIrq.attached);
   qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud);
   setProperty("sm8750-bt-host-ready", fBootError == 0);
-  note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError);
+  note("bt-path1: H4 controller %s error=%d (fixed %u, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError, kOperBaud);
 }
 
 // LE Meta 0x3e: [0x3e][len][subevent][status][handle lo][handle hi]...; Disconnection Complete 0x05: [05][04][status][handle][reason].
@@ -1087,7 +1098,15 @@ void Sm8750Bluetooth::pump()
   Port &p = gB.port;
   const bool attached = qbt_transport_active();
   if (attached != fSessionActive) {
-    if (!attached) fShim->resetSession();
+    if (!attached) {
+      note("bt-diag: close lastTx=%04x(len=%u) lastVsc=%04x(p=%02x%02x%02x%02x st=%02x ev=%u) scan=%u adv=%u rxAv=%zu rfPos=%zu txPend=%u pIbs=%u",
+           fShim->lastTxOp, fShim->lastTxPlen, fShim->lastVscOp,
+           fShim->lastVscP[0], fShim->lastVscP[1], fShim->lastVscP[2], fShim->lastVscP[3],
+           fShim->lastVscStatus, fShim->lastVscEvLen,
+           unsigned(fShim->scanTrans), unsigned(fShim->advRandTrans),
+           fShim->rxAvailable(), fShim->rxFramer.pos, qbt_transport_tx_pending(), p.ibs);
+      fShim->resetSession();
+    }
     fSessionActive = attached;
   }
   auto deliverToTty = [&](const uint8_t *buf, size_t len) -> size_t {
@@ -1108,7 +1127,7 @@ void Sm8750Bluetooth::pump()
         ++fRxPackets;
         if (type == kH4Event && bytes >= 5 && packet[0] == kEvCommandComplete) {
           ++fCompletions;
-          if (fCompletions <= 24)
+          if (fCompletions <= 64)
             note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
         }
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
@@ -1127,8 +1146,16 @@ void Sm8750Bluetooth::pump()
       drainShimRx();
     }
   };
+  auto serviceIbs = [&]() {
+    if (p.capturePeri && p.pendingWakeAck) {
+      p.pendingWakeAck = false;
+      const uint8_t ack = kIbsWakeAck;
+      (void)portSend(p, &ack, 1, 50);
+    }
+  };
   flush();
   (void)portPoll(p);
+  serviceIbs();
   flush();
   if (!attached) {
     qbt_transport_finish_close();
@@ -1145,6 +1172,12 @@ void Sm8750Bluetooth::pump()
       });
       if (!action) break;
       if (action == 2) {
+        if (fShim->vscCount <= 32)
+          note("bt-vsc#%llu: op=%04x plen=%u p=%02x %02x %02x %02x %02x %02x -> st=%02x ev=%u",
+               (unsigned long long)fShim->vscCount, fShim->lastVscOp, fShim->lastVscPlen,
+               fShim->lastVscP[0], fShim->lastVscP[1], fShim->lastVscP[2],
+               fShim->lastVscP[3], fShim->lastVscP[4], fShim->lastVscP[5],
+               fShim->lastVscStatus, fShim->lastVscEvLen);
         drainShimRx();
         continue;
       }
@@ -1153,6 +1186,23 @@ void Sm8750Bluetooth::pump()
         note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
              (unsigned long long)fShim->lastLeMaskTo);
       ++fTxPackets;
+      if (fTxPackets >= 30 && fTxPackets <= 64 && fShim->txBuf[0] == 0x01u && n >= 4u)
+        note("bt-tx#%llu: op=%04x plen=%u scan=%u adv=%u",
+             (unsigned long long)fTxPackets,
+             unsigned(uint16_t(fShim->txBuf[1]) | (uint16_t(fShim->txBuf[2]) << 8)),
+             unsigned(fShim->txBuf[3]), unsigned(fShim->scanTrans), unsigned(fShim->advRandTrans));
+      if (p.capturePeri && p.chipSleeping) {
+        const uint8_t wake = kIbsWakeInd;
+        (void)portSend(p, &wake, 1, 50);
+        const uint64_t waitEnd = nowUs() + 50000ULL;
+        while (p.chipSleeping && nowUs() < waitEnd) {
+          (void)portPoll(p);
+          serviceIbs();
+          if (!p.chipSleeping) break;
+          IODelay(200);
+        }
+        p.chipSleeping = false;
+      }
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
       const int rc = portSend(p, fShim->txBuf, n, 1000);
       fShim->consumeForwarded();
@@ -1173,6 +1223,7 @@ void Sm8750Bluetooth::pump()
         return;
       }
       (void)portPoll(p);
+      serviceIbs();
       flush();
     }
     if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {
@@ -1206,6 +1257,12 @@ void Sm8750Bluetooth::pump()
     setProperty("sm8750-bt-h4-resyncs", framing.resyncs, 64);
     setProperty("sm8750-bt-h4-oversized", framing.oversized, 64);
     setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
+    char diagBuf[160];
+    snprintf(diagBuf, sizeof diagBuf, "tx=%04x vsc=%04x(%02x%02x%02x%02x->%02x) scan=%u adv=%u rxAv=%zu rf=%zu pIbs=%u",
+             fShim->lastTxOp, fShim->lastVscOp, fShim->lastVscP[0], fShim->lastVscP[1], fShim->lastVscP[2], fShim->lastVscP[3],
+             fShim->lastVscStatus, unsigned(fShim->scanTrans), unsigned(fShim->advRandTrans),
+             fShim->rxAvailable(), fShim->rxFramer.pos, p.ibs);
+    setProperty("sm8750-bt-diag", diagBuf);
     note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
          p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
          framing.resyncs, framing.oversized, framing.ibs);

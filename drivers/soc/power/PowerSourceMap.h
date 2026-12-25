@@ -57,7 +57,9 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
     p.valid = p.percent >= 0 && p.percent <= 100 && p.fullMah >= 4000 && p.fullMah <= 20000 &&
         p.designMah >= 4000 && p.designMah <= 20000 && p.rawMah >= 0 &&
         p.rawMah <= p.fullMah + p.fullMah / 20 && p.voltageMv >= 2500 && p.voltageMv <= 5000;
-    p.online = view.modelKnown ? view.online : v[PbmUsbOnline] != 0;
+    const bool usbOnline = pagani_bm_has(&b, PbmUsbOnline) ? v[PbmUsbOnline] != 0 : v[PbmUsbOnline] != 0;
+    const bool wlsOnline = pagani_bm_has(&b, PbmWlsOnline) && v[PbmWlsOnline] != 0;
+    p.online = view.modelKnown ? view.online : (usbOnline || wlsOnline);
     p.amperageMa = int(-int64_t(v[PbmCurrent]) / 1000);
     p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
     p.charging = p.online && !p.full && view.enabled && !view.limitHeld && (view.holding ||
@@ -83,19 +85,67 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
         p.mv = view.mv; p.ma = view.ma;
         p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
     } else if (p.online) {
-        p.mv = p.contractKnown && c.mv > 0 ? c.mv : v[PbmUsbVoltage] >= 3500000 ? v[PbmUsbVoltage] / 1000 : 5000;
-        p.ma = p.contractKnown && c.ma > 0 ? c.ma : v[PbmUsbCurrentMax] > 0 ? v[PbmUsbCurrentMax] / 1000 :
-            v[PbmUsbInputLimit] > 0 ? v[PbmUsbInputLimit] / 1000 : 500;
-        p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
-    }
-    if (p.online && !(view.pump && view.pumpMv && view.pumpMa)) {
-        p.systemVoltageInMv = (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] > 0)
-            ? uint32_t(v[PbmUsbVoltage] / 1000) : 0;
-        p.systemCurrentInMa = (pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
-            ? uint32_t(v[PbmUsbCurrent] / 1000) : 0;
-        p.systemPowerInMw = (uint64_t(p.systemVoltageInMv) * p.systemCurrentInMa + 500ULL) / 1000ULL;
+        const uint32_t usbInMv = (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] > 0) ? uint32_t(v[PbmUsbVoltage] / 1000) : 0;
+        const uint32_t usbInMa = (pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0) ? uint32_t(v[PbmUsbCurrent] / 1000) : 0;
+        const uint64_t usbInMw = (uint64_t(usbInMv) * usbInMa + 500ULL) / 1000ULL;
+        const uint32_t wlsInMv = (wlsOnline && pagani_bm_has(&b, PbmWlsVoltage) && v[PbmWlsVoltage] > 0) ? uint32_t(v[PbmWlsVoltage] / 1000) : 0;
+        const uint32_t wlsInMa = (wlsOnline && pagani_bm_has(&b, PbmWlsCurrent) && v[PbmWlsCurrent] > 0) ? uint32_t(v[PbmWlsCurrent] / 1000) : 0;
+        const uint64_t wlsInMw = (uint64_t(wlsInMv) * wlsInMa + 500ULL) / 1000ULL;
+        const bool wlsDirect = wlsOnline && wlsInMv >= 7500 && usbInMv < 7500;
+        const bool preferWls = wlsOnline && (wlsInMw > usbInMw || !usbOnline || wlsDirect);
+        if (preferWls) {
+            const uint32_t wlsMaxMa = (pagani_bm_has(&b, PbmWlsCurrentMax) && v[PbmWlsCurrentMax] > 0) ? uint32_t(v[PbmWlsCurrentMax] / 1000) : 0;
+            const uint32_t usbMaxMa = (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0) ? uint32_t(v[PbmUsbCurrentMax] / 1000) : 0;
+            p.mv = wlsInMv >= 3500 ? wlsInMv : 5000;
+            const uint32_t capMa = (!usbOnline && usbMaxMa > wlsMaxMa) ? usbMaxMa : wlsMaxMa;
+            p.ma = capMa > 0 ? capMa : (wlsInMa > 0 ? wlsInMa : 500);
+            p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
+            if (p.adapterKind == AdapterKind::UsbHost) { p.adapterKind = AdapterKind::UsbPd; p.description = adapterDescription(p.adapterKind); }
+        } else {
+            p.mv = p.contractKnown && c.mv > 0 ? c.mv : v[PbmUsbVoltage] >= 3500000 ? v[PbmUsbVoltage] / 1000 : 5000;
+            p.ma = p.contractKnown && c.ma > 0 ? c.ma : v[PbmUsbCurrentMax] > 0 ? v[PbmUsbCurrentMax] / 1000 :
+                v[PbmUsbInputLimit] > 0 ? v[PbmUsbInputLimit] / 1000 : 500;
+            p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
+        }
     }
     p.batteryPowerMw = divRoundSigned(int64_t(p.voltageMv) * int64_t(p.amperageMa), 1000);
+    if (p.online && !(view.pump && view.pumpMv && view.pumpMa)) {
+        const uint32_t usbInMv = (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] > 0)
+            ? uint32_t(v[PbmUsbVoltage] / 1000) : 0;
+        const uint32_t usbInMa = (pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
+            ? uint32_t(v[PbmUsbCurrent] / 1000) : 0;
+        const uint64_t usbInMw = (uint64_t(usbInMv) * usbInMa + 500ULL) / 1000ULL;
+        const uint32_t wlsInMv = (wlsOnline && pagani_bm_has(&b, PbmWlsVoltage) && v[PbmWlsVoltage] > 0)
+            ? uint32_t(v[PbmWlsVoltage] / 1000) : 0;
+        const uint32_t wlsInMa = (wlsOnline && pagani_bm_has(&b, PbmWlsCurrent) && v[PbmWlsCurrent] > 0)
+            ? uint32_t(v[PbmWlsCurrent] / 1000) : 0;
+        const uint64_t wlsInMw = (uint64_t(wlsInMv) * wlsInMa + 500ULL) / 1000ULL;
+        const bool wlsDirect = wlsOnline && wlsInMv >= 7500 && usbInMv < 7500;
+        const bool useWlsIn = wlsOnline && (wlsInMw > usbInMw || (!usbOnline && wlsInMv >= 3500) || wlsDirect);
+        if (useWlsIn) {
+            p.systemVoltageInMv = wlsInMv;
+            p.systemCurrentInMa = wlsInMa;
+            p.systemPowerInMw = wlsInMw;
+        } else {
+            p.systemVoltageInMv = usbInMv;
+            p.systemCurrentInMa = usbInMa;
+            p.systemPowerInMw = usbInMw;
+        }
+        // Autonomous ADSP 2:1 PD/PPS direct-charge (e.g. TB322FC ~9.1-9.7 V -> ~12 A pack):
+        // firmware throttles the switching-charger path to ~3-200 mA while the internal charge
+        // pump delivers >10 W straight into the pack. Report the conservative physical lower
+        // bound (pack charging power + measured buck path) instead of ~0.1 W / 2 W.
+        if (p.systemVoltageInMv >= 7500 && p.batteryPowerMw > 10000 &&
+            p.systemPowerInMw * 2ULL < uint64_t(p.batteryPowerMw)) {
+            const uint64_t floorInMw = uint64_t(p.batteryPowerMw) + p.systemPowerInMw;
+            p.systemPowerInMw = floorInMw;
+            p.systemCurrentInMa = uint32_t((floorInMw * 1000ULL + p.systemVoltageInMv / 2) / p.systemVoltageInMv);
+            if (!view.raised && p.mv >= 7500 && p.systemCurrentInMa > p.ma) {
+                p.ma = p.systemCurrentInMa;
+                p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
+            }
+        }
+    }
     const int64_t loadMw = int64_t(p.systemPowerInMw) - p.batteryPowerMw;
     p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
     return p;

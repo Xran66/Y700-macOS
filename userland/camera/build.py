@@ -19,7 +19,7 @@ def build(output):
     output.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3', '-Wall', '-Wextra', '-Werror',
-             '-fobjc-arc', '-fblocks', '-I', str(driver)]
+             '-fobjc-arc', '-fblocks', '-I', str(driver)] + (['-DERHAI_BOARD_ELDEN=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else [])
     for name in ('CameraClient', 'main', 'App'):
         subprocess.run([cc, *flags, '-c', str(source / (name + '.m')), '-o', str(output / (name + '.o'))], check=True)
     app = output / 'install/Applications/ErhaiCamera.app/Contents'

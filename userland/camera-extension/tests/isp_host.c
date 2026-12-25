@@ -78,7 +78,7 @@ static void test_ccm_and_tone_lut_invariants(void)
         16u, 16u, 0u, 0u, 16u, 16u,
         8u, 8u, 3u,
         3215u, 3215u, 3215u, erhaiIspBuildCcm(0u),
-        1u, 1, 0,
+        1u, 1, 0, 959u,
     };
     erhaiIspRenderBlocks(&job, 0u, 4u);
     assert(uvBuf[0] == 128u && uvBuf[1] == 128u);
@@ -93,10 +93,24 @@ static void test_ccm_and_tone_lut_invariants(void)
   }
 
   // Highlight clip protection: saturated sensor white under strong indoor AWB gains
-  // must stay near-white (no magenta dip on G).
+  // (including low digital=0.85..1.0 where mulG < 4095/full) must stay pure neutral white
+  // with zero magenta dip on G, while unclipped/single-channel red/magenta objects stay vivid.
   uint8_t hr = 0, hg = 0, hb = 0;
   erhaiIspShadePixel(959u, 959u, 959u, 5200u, 3900u, 7800u, lut, &hr, &hg, &hb);
-  assert(hr == 255u && hb == 255u && hg >= 245u);
+  assert(hr == 255u && hg == 255u && hb == 255u);
+  // GC08A8 indoor AWB (gainR=1.88, gainB=1.37) at digital=0.85 & 1.00 (previously RGB 255,210..216,255):
+  erhaiIspShadePixel(959u, 959u, 959u, 5138u, 2733u, 3744u, lut, &hr, &hg, &hb);
+  assert(hr == 255u && hg == 255u && hb == 255u);
+  erhaiIspShadePixel(959u, 959u, 959u, 6044u, 3215u, 4405u, lut, &hr, &hg, &hb);
+  assert(hr == 255u && hg == 255u && hb == 255u);
+  // G-only saturated halo around ceiling light (I=1.35x full): must remain neutral gray/white.
+  erhaiIspShadePixel(689u, 959u, 945u, 5138u, 2733u, 3744u, lut, &hr, &hg, &hb);
+  assert(hr >= 250u && hg >= 250u && hb >= 250u && abs((int)hr - (int)hg) <= 1 && abs((int)hb - (int)hg) <= 1);
+  // Saturated pure red LED & real magenta neon (G unclipped) must NOT be washed out to white.
+  erhaiIspShadePixel(959u, 150u, 100u, 6044u, 3215u, 4405u, lut, &hr, &hg, &hb);
+  assert(hr == 255u && hg == 0u && hb < 60u);
+  erhaiIspShadePixel(800u, 180u, 750u, 6044u, 3215u, 4405u, lut, &hr, &hg, &hb);
+  assert(hr == 255u && hg == 0u && hb == 255u);
 
   // CCM improves channel separation for a desaturated raw skin/red tone (R=500, G=350, B=260).
   uint8_t sr = 0, sg = 0, sb = 0;

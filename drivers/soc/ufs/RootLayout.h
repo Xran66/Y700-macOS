@@ -7,6 +7,7 @@
 struct StoreLayout {
   PartitionRange macos;                   // 4096-byte LBAs on LUN 0
   PartitionRange nvram;                   // macos_nvram, the boot guard counters (boot_guard.h); zero when absent or duplicated
+  PartitionRange esp;                     // macos_esp (EFI System Partition, LBA >= 6000000); zero when absent or duplicated
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
 };
@@ -98,7 +99,8 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
   // GPT encodes the first three GUID fields little-endian.
   static const uint8_t apfs[] = { 0xef,0x57,0x34,0x7c,0,0,0xaa,0x11,0xaa,0x11,0,0x30,0x65,0x43,0xec,0xac };
   static const uint8_t nvramType[] = BOOT_GUARD_PART_TYPE_GPT;
-  unsigned nvrams = 0;
+  static const uint8_t espType[] = { 0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b };
+  unsigned nvrams = 0, esps = 0;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -128,6 +130,11 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
       ++nvrams;
       continue;
     }
+    if (!memcmp (entry, espType, sizeof (espType)) && !strcmp (label, "macos_esp") && entryFirst >= 6000000ULL) {
+      layout->esp = { entryFirst, entryLast };
+      ++esps;
+      continue;
+    }
     if (memcmp (entry, apfs, sizeof (apfs)) || strcmp (label, kMacosName)) continue;
     if (layout->macos.first) {
       *why = "duplicate macos partition";
@@ -140,6 +147,7 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
     return false;
   }
   if (nvrams != 1) layout->nvram = {};
+  if (esps != 1) layout->esp = {};
   gRootDiagnostic.first = layout->macos.first;
   gRootDiagnostic.last = layout->macos.last;
   return true;

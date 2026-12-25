@@ -136,7 +136,11 @@ constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;
 // ---- the link and the controller ----
 // DT max-speed 3200000; the controller starts at 115200 (Linux's init speed for every QCA UART part); the stock NVMs carry
 // baud index 0x11 (3.2 Mbit/s). Hardware flow control (CTS/RTS) on both sides.
+#ifdef ELDEN_BT_WCN7861
+constexpr uint32_t kInitBaud = 115200, kOperBaud = 8000000;
+#else
 constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000;
+#endif
 // pwrseq-qcom-wcn's wcn7860 entry: the six rails (shared with Wi-Fi), then the enable pin high, then 50 ms before the chip
 // answers; no gap between the two enable pins (its gpio_enable_delay is 0 for this part). Ubuntu runs Bluetooth with no RF
 // clock vote on the PMU (K:f46f8386ed88).

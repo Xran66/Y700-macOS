@@ -31,6 +31,8 @@
 #include "PowerKey.h"
 #include "Sm8750PmicIrq.h"
 #include <Sm8750PowerContract.h>
+#include <Sm8750BitI2c.h>
+#include "EldenHaptics.h"
 
 using namespace erhaibuttons;
 using namespace sm8750spmi;
@@ -41,6 +43,93 @@ volatile int32_t erhai_buttons_stage = 0;
 }
 
 namespace {
+
+
+// ---- Dual AW86937 Linear Haptics (TLMM GPIO 56/57 bit-bang I2C, elden-haptics=1) ----
+struct HapticTlmmPin {
+  IOMemoryMap *map = nullptr;
+  volatile uint32_t *base = nullptr;
+  uint32_t savedCtl = 0, savedIo = 0, relCtl = 0;
+  bool open(uint32_t pa) {
+    if (base) return true;
+    IODeviceMemory *m = IODeviceMemory::withRange(pa, 4096u);
+    map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    base = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+    return base != nullptr;
+  }
+  uint32_t rd(unsigned off) const { uint32_t v = base[off >> 2]; __asm__ volatile("dsb sy" ::: "memory"); return v; }
+  void wr(unsigned off, uint32_t v) const { base[off >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); }
+};
+
+struct HapticI2cAdapter {
+  HapticTlmmPin sda, scl, rstL, rstR;
+  sm8750i2c::BitI2c master;
+  bool busOpen = false;
+  static void drive(HapticTlmmPin &p, bool rel) { p.wr(0u, rel ? p.relCtl : (p.relCtl | 0x200u)); }
+  bool mapOnce() {
+    return sda.open(eldenhaptics::kTlmmBase + eldenhaptics::kSdaGpio * 0x1000u) &&
+           scl.open(eldenhaptics::kTlmmBase + eldenhaptics::kSclGpio * 0x1000u) &&
+           rstL.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetLeftGpio * 0x1000u) &&
+           rstR.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetRightGpio * 0x1000u);
+  }
+  bool resetPinsHigh(uint8_t &maskOut) {
+    maskOut = 0;
+    if (!mapOnce()) return false;
+    auto checkPin = [](HapticTlmmPin &p) {
+      const uint32_t ctl = p.rd(0u), io = p.rd(4u);
+      return ((ctl & (15u << 2)) == 0u) && ((ctl & (1u << 9)) != 0u) && ((io & 2u) != 0u);
+    };
+    if (checkPin(rstL)) maskOut |= 1u;
+    if (checkPin(rstR)) maskOut |= 2u;
+    return maskOut != 0u;
+  }
+  bool acquire() {
+    if (!mapOnce()) return false;
+    sda.savedCtl = sda.rd(0u); sda.savedIo = sda.rd(4u) & 2u;
+    scl.savedCtl = scl.rd(0u); scl.savedIo = scl.rd(4u) & 2u;
+    sda.relCtl = (sda.savedCtl & ~0x3ffu) | 3u | ((sda.savedCtl & 0x800u) ? 0x1000u : 0u);
+    scl.relCtl = (scl.savedCtl & ~0x3ffu) | 3u | ((scl.savedCtl & 0x800u) ? 0x1000u : 0u);
+    if (!((sda.rd(4u) & 1u) && (scl.rd(4u) & 1u))) return false;
+    drive(sda, true); sda.wr(4u, 0u);
+    drive(scl, true); scl.wr(4u, 0u);
+    busOpen = true;
+    master.configure({
+      this,
+      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->sda, r); },
+      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->scl, r); },
+      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->sda.rd(4u) & 1u); },
+      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->scl.rd(4u) & 1u); },
+      [](void *, unsigned us) { IODelay(us); },
+    }, 5u, 2000u);
+    IODelay(12u);
+    return true;
+  }
+  void release() {
+    if (!busOpen) return;
+    drive(scl, true); scl.wr(4u, scl.savedIo); scl.wr(0u, scl.savedCtl);
+    drive(sda, true); sda.wr(4u, sda.savedIo); sda.wr(0u, sda.savedCtl);
+    busOpen = false;
+  }
+  bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
+    return master.writeRead(addr, &reg, 1u, &out, 1u) == sm8750i2c::I2c::ok;
+  }
+  bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
+    uint8_t buf[2] = {reg, val};
+    return master.write(addr, buf, 2u) == sm8750i2c::I2c::ok;
+  }
+  bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *data, size_t n) {
+    if (n > 16u) return false;
+    uint8_t buf[17];
+    buf[0] = reg;
+    memcpy(buf + 1, data, n);
+    return master.write(addr, buf, unsigned(n + 1u)) == sm8750i2c::I2c::ok;
+  }
+  bool readBlock(uint8_t addr, uint8_t reg, uint8_t *data, size_t n) {
+    return master.writeRead(addr, &reg, 1u, data, unsigned(n)) == sm8750i2c::I2c::ok;
+  }
+  void delayUs(unsigned us) { IODelay(us); }
+};
 
 struct Args {
   uint32_t level;   // erhai-buttons
@@ -210,6 +299,15 @@ class ErhaiButtons : public IOService {
   IOLock *fLock = nullptr;
   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
   uint32_t fSleeps = 0;
+  // Dual AW86937 linear haptics (elden-haptics=1)
+  IOLock *fHapticsLock = nullptr;
+  HapticI2cAdapter fHapticBus;
+  bool fHapticsEnabled = false;
+  uint8_t fHapticsReadyMask = 0;
+  uint16_t fHapticsIdL = 0, fHapticsIdR = 0;
+  uint32_t fHapticsPulses = 0, fHapticsErrors = 0;
+  void initHaptics();
+  void standbyHaptics();
 
   bool probeKeys();
   bool publishButtons();
@@ -229,6 +327,7 @@ public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
+  IOReturn setProperties(OSObject *properties) override;
 };
 
 OSDefineMetaClassAndStructors(ErhaiButtons, IOService)
@@ -259,6 +358,7 @@ bool ErhaiButtons::start(IOService *provider)
   }
   thread_deallocate(thread);
   fRunning = true;
+  initHaptics();
   registerService();
   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
   setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
@@ -587,6 +687,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
     }
     const bool parked = fParked;
     IOLockUnlock(fLock);
+    standbyHaptics();
     fWentOff = true;
     note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
          parked ? "the key thread is parked (the kernel reads the power key while suspended)"
@@ -600,6 +701,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
   IOLockWakeup(fLock, &fSleepWanted, false);
   IOLockUnlock(fLock);
+  if (fHapticsEnabled) initHaptics();
   return sm8750power::kAckNow;
 }
 
@@ -645,4 +747,75 @@ void ErhaiButtons::describe(uint64_t seconds)
     OSSafeReleaseNULL(drivers);
   }
   OSSafeReleaseNULL(interfaces);
+}
+
+
+void ErhaiButtons::initHaptics()
+{
+  const uint32_t en = bootArg("elden-haptics", 0);
+  fHapticsEnabled = (en == 1u);
+  setProperty("EldenHapticsEnabled", fHapticsEnabled ? kOSBooleanTrue : kOSBooleanFalse);
+  if (!fHapticsEnabled) return;
+  if (!fHapticsLock) fHapticsLock = IOLockAlloc();
+  if (!fHapticsLock) return;
+  IOLockLock(fHapticsLock);
+  uint8_t resetMask = 0;
+  fHapticsReadyMask = 0;
+  fHapticsIdL = fHapticsIdR = 0;
+  if (fHapticBus.resetPinsHigh(resetMask) && fHapticBus.acquire()) {
+    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
+    if ((resetMask & 1u) && ctrl.initMotor(eldenhaptics::kAddrLeft, fHapticsIdL)) fHapticsReadyMask |= 1u;
+    if ((resetMask & 2u) && ctrl.initMotor(eldenhaptics::kAddrRight, fHapticsIdR)) fHapticsReadyMask |= 2u;
+    fHapticBus.release();
+  }
+  IOLockUnlock(fHapticsLock);
+  setProperty("EldenHapticsResetMask", resetMask, 32);
+  setProperty("EldenHapticsReadyMask", fHapticsReadyMask, 32);
+  setProperty("EldenHapticsLeftID", fHapticsIdL, 32);
+  setProperty("EldenHapticsRightID", fHapticsIdR, 32);
+  setProperty("EldenHapticsPulses", fHapticsPulses, 32);
+  setProperty("EldenHapticsErrors", fHapticsErrors, 32);
+  IOLog("EldenHaptics: dual AW86937 ready mask=0x%x reset=0x%x id=0x%04x/0x%04x (7.0V cap, 3 SRAM waves)\n",
+        fHapticsReadyMask, resetMask, fHapticsIdL, fHapticsIdR);
+}
+
+void ErhaiButtons::standbyHaptics()
+{
+  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return;
+  IOLockLock(fHapticsLock);
+  if (fHapticBus.acquire()) {
+    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
+    if (fHapticsReadyMask & 1u) ctrl.standby(eldenhaptics::kAddrLeft);
+    if (fHapticsReadyMask & 2u) ctrl.standby(eldenhaptics::kAddrRight);
+    fHapticBus.release();
+  }
+  IOLockUnlock(fHapticsLock);
+}
+
+IOReturn ErhaiButtons::setProperties(OSObject *properties)
+{
+  auto *dict = OSDynamicCast(OSDictionary, properties);
+  if (!dict) return kIOReturnBadArgument;
+  auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse"));
+  if (!num) return IOService::setProperties(properties);
+  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return kIOReturnNotReady;
+  const auto req = eldenhaptics::decodePulse(num->unsigned32BitValue());
+  if (!req.valid) return kIOReturnBadArgument;
+  bool ok = false;
+  IOLockLock(fHapticsLock);
+  if (!fWentOff && fHapticBus.acquire()) {
+    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
+    const uint8_t mask = req.motorMask & fHapticsReadyMask;
+    bool okL = true, okR = true;
+    if (mask & 1u) okL = ctrl.playOnce(eldenhaptics::kAddrLeft, req.wave, req.gain);
+    if (mask & 2u) okR = ctrl.playOnce(eldenhaptics::kAddrRight, req.wave, req.gain);
+    fHapticBus.release();
+    ok = (mask != 0u) && okL && okR;
+  }
+  if (ok) ++fHapticsPulses; else ++fHapticsErrors;
+  const uint32_t pulses = fHapticsPulses, errs = fHapticsErrors;
+  IOLockUnlock(fHapticsLock);
+  setProperty("EldenHapticsPulses", pulses, 32);
+  setProperty("EldenHapticsErrors", errs, 32);
+  return ok ? kIOReturnSuccess : kIOReturnIOError;
 }

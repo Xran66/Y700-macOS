@@ -230,39 +230,39 @@ max_mv = 1256
 
 [[wifi.firmware]]
 name = "amss20.bin"
-size = 6840384
-sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
-sbl_sha256 = "a195d51da0d80cc3727c0c22d84ba5286eff6e0c4f6540ed331fe733ea1bdb22"
+size = 6959168
+sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+sbl_sha256 = "6e8eaa6ac576a867a1d2bbed4cfb9592f3bcdc27108d894f0204247ac50ead2e"
 
 [[wifi.firmware]]
 name = "phy_ucode20.elf"
 size = 290816
-sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
+sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
 
 [[wifi.firmware]]
 name = "aux_ucode20.elf"
 size = 61440
-sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
+sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
 
 [[wifi.firmware]]
 name = "bdwlan.elf"
-size = 125264
-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
+size = 125420
+sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
 
 [[wifi.firmware]]
 name = "regdb.bin"
 size = 24278
-sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
+sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
 
 [[wifi.firmware]]
 name = "qdss_trace_config_v2.cfg"
-size = 6241
-sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
+size = 6237
+sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
 
 # Linux sm8750-erhai.dts and the ABL reserved-memory and audio endpoints.
 [adsp]
 image_base = 0x9ee00000
-image_size = 0x05080000
+image_size = 0x03a80000
 dtb_base = 0x9ed80000
 dtb_size = 0x80000
 smem = 0x81d00000
@@ -473,11 +473,11 @@ ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
 # Linux sm8750-erhai.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down).
 pon_ppid = 0x013
 pon_power_bit = 0x80
-pon_vol_up_bit = 0x40
-pon_vol_down_bit = 0x00
+pon_vol_up_bit = 0x00
+pon_vol_down_bit = 0x40
 gpio_ppid = 0x18d
-gpio_vol_down_bit = 0x01
-gpio_vol_up_bit = 0x00
+gpio_vol_down_bit = 0x00
+gpio_vol_up_bit = 0x01
 
 [rtc]
 # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
@@ -755,12 +755,6 @@ name = "opd2415"
 product = "OnePlus Pad 3"
 project_ids = ["24976", "24926"]
 super_last_lba = 3228633
-
-[[variants.wifi_firmware]]
-name = "bdwlan.elf"
-path = "opd2415/bdwlan.elf"
-size = 125264
-sha256 = "8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d"
 
 [boot]
 # The SoCs this board exists with, as (SMEM SoC id, revision): the root qcom,msm-id every erhai overlay of the stock dtbo has.

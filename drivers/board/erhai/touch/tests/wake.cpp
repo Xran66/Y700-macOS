@@ -211,5 +211,35 @@ int main()
         assert(m.step(hw, false, false) == kFallbackPollMs && hw.frameReads == 0);
     }
 
+        // Panel-powered display sleep (reloadOnWake=false): alive SRAM skips 2.8s SPI reload.
+    {
+        FakeTouchHw hw;
+        TouchWakeMachine m;
+        m.reloadOnWake = false;
+        assert(m.step(hw, true, true) == kAsleepWaitMs);
+        hw.firmwareAlive = true;
+        hw.pendingEdges = 3; // 1 cleared on Wake + 2 frames in Active
+
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+        assert(m.phase == WakePhase::Active);
+        assert(m.wakes == 1 && m.aliveChecks == 1 && m.aliveSkips == 1 && m.reloads == 0);
+        assert(m.drainedFrames == 2 && hw.frameReads == 2 && hw.irqArmed);
+    }
+
+    // Panel-powered display sleep (reloadOnWake=false): lost SRAM still falls back to reload.
+    {
+        FakeTouchHw hw;
+        TouchWakeMachine m;
+        m.reloadOnWake = false;
+        assert(m.step(hw, true, true) == kAsleepWaitMs);
+        hw.firmwareAlive = false;
+        hw.reloadOk = true;
+
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+        assert(m.phase == WakePhase::Active);
+        assert(m.wakes == 1 && m.aliveChecks == 1 && m.aliveSkips == 0 && m.reloads == 1);
+        assert(hw.irqArmed);
+    }
+
     return 0;
 }

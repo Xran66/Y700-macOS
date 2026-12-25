@@ -191,12 +191,15 @@ int captureHardwareOn(void *owner) {
         s->setProperty("CaptureLdo2I", observed[1], 32);
         railsOn = true;
     }
-    if (!resetReleased) {
+    auto pulseReset = []() {
         bits(resetPin,4,2,0);
         bits(resetPin,0,0x3ff,(1u<<9)|(2u<<6)); // GPIO output, 6 mA
-        IODelay(20);
+        IOSleep(1);
         bits(resetPin,4,2,2);
-        IODelay(20);
+        IOSleep(2);
+    };
+    if (!resetReleased) {
+        pulseReset();
         resetReleased=true;
     }
     if (!pins()) return fail(s,"SoundWire pin configuration failed");
@@ -205,6 +208,16 @@ int captureHardwareOn(void *owner) {
     reportBus(s,txBus,true);
     bool rxAttached=rxBus.start(micboard::rx_uid);
     reportBus(s,rxBus,false);
+    if (!txAttached || !rxAttached) {
+        // Recover WCD939x if its SoundWire slave stayed latched across stop/sleep.
+        codecPrepared=false;
+        pulseReset();
+        txAttached=txBus.start(micboard::tx_uid);
+        reportBus(s,txBus,true);
+        rxAttached=rxBus.start(micboard::rx_uid);
+        reportBus(s,rxBus,false);
+        s->setProperty("CaptureResetRecovered",(txAttached && rxAttached)?kOSBooleanTrue:kOSBooleanFalse);
+    }
     if (!txAttached) return fail(s,"TX slave enumeration failed");
     uint8_t chip, status, efuse;
     if (!txBus.read(0x3402,chip) || !txBus.read(0x30ef,status) || !txBus.read(0x34b0,efuse))

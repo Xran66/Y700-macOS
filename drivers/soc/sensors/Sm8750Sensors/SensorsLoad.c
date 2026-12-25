@@ -57,7 +57,7 @@ uint32_t sl_contents(const SspPack *pack)
 {
     uint32_t bits = 0;
     if (ssp_find(pack, "/vendor/etc/sensors/sns_reg_config") >= 0) bits |= SL_HAS_REG_CONFIG;
-    if (ssp_find(pack, "/odm/etc/sensor/config/json_list") >= 0) bits |= SL_HAS_JSON_LIST;
+    if (ssp_find(pack, "/odm/etc/sensor/config/json_list") >= 0 || ssp_find(pack, "/vendor/etc/sensors/config/json.lst") >= 0) bits |= SL_HAS_JSON_LIST;
     if (has_prefix(pack, "/mnt/vendor/persist/sensors/registry/registry/")) bits |= SL_HAS_REGISTRY;
     if (ssp_find(pack, "/sys/devices/soc0/soc_id") >= 0) bits |= SL_HAS_SOC0;
     return bits;

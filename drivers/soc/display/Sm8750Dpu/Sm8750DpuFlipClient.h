@@ -52,6 +52,7 @@ struct Sm8750DpuVsyncRequest {
   uint64_t seq;                 // monotonic hardware vsync sequence number
   uint32_t irqLive;             // 1 if Sm8750Dpu is serving, not paused, and SPI 83 vsync IRQ is live
   uint32_t active;              // 1 if INTF1 vsync IRQ is currently enabled
+  const volatile uint32_t *activeHzPtr;  // live Sm8750Dpu active refresh Hz (atomic)
 };
 
 // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's

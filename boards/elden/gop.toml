@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# NativeGopDisplay takes geometry from the boot console (TB322FC CSOT PP8807HB1-1 1904x3040).
+[arm-io.gop-display.string]
+compatible = "paravirtualizedgraphics,gpu"
+framebuffer-format = "x8r8g8b8"
+
+[arm-io.gop-display.u32]
+native-gop-display = 1
+framebuffer-width = 1904
+framebuffer-height = 3040
+framebuffer-stride = 7616
+panel-width-mm = 118
+panel-height-mm = 189
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xfc800000
+framebuffer-size = 0x2b00000

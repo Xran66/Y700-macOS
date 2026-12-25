@@ -138,12 +138,44 @@ void testReadTransaction() {
     assert(s.highAfterLoadPaces == 16);
 }
 
+
+void testFastTxAndTrimPoll() {
+    assert(spiFastTxHalfCycleTicks(0, 10000000u) == 1ULL);
+    assert(spiFastTxHalfCycleTicks(19200000ULL, 10000000u) == 1ULL);
+    assert(spiFastTxHalfCycleTicks(24000000ULL, 10000000u) == 2ULL);
+    assert(spiFastTxHalfCycleTicks(UINT64_MAX, 10000000u) == 1ULL);
+
+    // Trim ready on 3rd attempt sleeps initial + 2 retries only.
+    unsigned slept = 0, probes = 0;
+    bool ok = pollTrimReady(15u, 15u, 32u,
+        [&](unsigned a) { ++probes; return a == 2u; },
+        [&](unsigned ms) { slept += ms; },
+        []() { return false; });
+    assert(ok && probes == 3u && slept == 45u);
+
+    // Abort stops immediately before probing.
+    slept = 0; probes = 0;
+    ok = pollTrimReady(15u, 15u, 32u,
+        [&](unsigned) { ++probes; return true; },
+        [&](unsigned ms) { slept += ms; },
+        []() { return true; });
+    assert(!ok && probes == 0u && slept == 15u);
+
+    // Timeout exhausts maxAttempts cleanly.
+    slept = 0; probes = 0;
+    ok = pollTrimReady(15u, 15u, 5u,
+        [&](unsigned) { ++probes; return false; },
+        [&](unsigned ms) { slept += ms; },
+        []() { return false; });
+    assert(!ok && probes == 5u && slept == 15u + 4u * 15u);
+}
 }  // namespace
 
 int main() {
     testHalfCycleTicks();
     testWriteByte();
     testReadTransaction();
+    testFastTxAndTrimPoll();
     puts("touch spi-timing: passed");
     return 0;
 }

@@ -1,3 +1,4 @@
+#include <cassert>
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of Sm8750Policy's state machine (Policy.h): every combination of cover x power source x display x Low Power Mode x
 // system sleep (absent, on without the cover-open wake, on with it) against the rules; then the sequences IOPMrootDomain,
@@ -26,6 +27,8 @@ static std::string str(const Actions &a)
     switch (x.kind) {
       case Kind::root: s += std::string("root:") + rootName(x.value); break;
       case Kind::userActive: s += "user"; break;
+      case Kind::displaySleep: s += "displaySleep"; break;
+      case Kind::deferSleep: s += "deferSleep:" + std::to_string(x.value); break;
       case Kind::thermalProfile: s += "profile:" + std::to_string(x.value); break;
       case Kind::gpuCeiling: s += "gpu:" + std::to_string(x.value) + (x.client ? "@" + std::to_string(x.client) : ""); break;
     }
@@ -108,8 +111,8 @@ static void table()
                     Actions out;
                     const char *why = "";
                     const Key k = e.powerKey(in, 200, out, &why);
-                    if (!in.sleepOn) CHECK(k == Key::passThrough && out.n == 0);
-                    else if (screen == Screen::off) CHECK(k == Key::wakeDisplay && str(out) == "user");
+                    if (screen == Screen::off) CHECK(k == Key::wakeDisplay && str(out) == "user");
+                    else if (!in.sleepOn) CHECK(k == Key::sleep && str(out) == "displaySleep");
                     else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
                     Actions longPress;
                     CHECK(e.powerKey(in, 1500, longPress, &why) == Key::passThrough && longPress.n == 0);
@@ -740,5 +743,100 @@ int main()
     return 1;
   }
   std::printf("policy_host: all %d checks passed\n", checks);
+
+  // Anti-double-sleep guard during display-sleep transition window (elden powerkey fix)
+  {
+    Config cfg{};
+    cfg.act = true;
+    cfg.powerKey = true;
+    Engine e(cfg);
+    Inputs in{};
+    in.screen = Screen::on;
+    in.sleepOn = false;
+    Actions out;
+    const char *why = "";
+    // 1st press while screen on -> displaySleep
+    assert(e.powerKey(in, 80, out, &why, 10000) == Key::sleep);
+    assert(out.n == 1 && out.a[0].kind == Kind::displaySleep);
+    // 2nd rapid press 400 ms later while WindowServer still fading out (in.screen still on) -> MUST wake, NOT double-sleep!
+    out = {};
+    assert(e.powerKey(in, 80, out, &why, 10400) == Key::wakeDisplay);
+    assert(out.n == 1 && out.a[0].kind == Kind::userActive);
+    // 3rd press after cancel -> displaySleep again
+    out = {};
+    assert(e.powerKey(in, 80, out, &why, 10900) == Key::sleep);
+    assert(out.n == 1 && out.a[0].kind == Kind::displaySleep);
+    // After 2500 ms window expires with screen still on -> normal displaySleep
+    out = {};
+    assert(e.powerKey(in, 80, out, &why, 13500) == Key::sleep);
+    assert(out.n == 1 && out.a[0].kind == Kind::displaySleep);
+    // Once display actually goes off via step(), transition guard clears and next press wakes cleanly
+    in.screen = Screen::off;
+    (void)e.step(in, 13800);
+    out = {};
+    assert(e.powerKey(in, 80, out, &why, 14000) == Key::wakeDisplay);
+    assert(out.n == 1 && out.a[0].kind == Kind::userActive);
+    (void)"powerKeyTransitionAntiDoubleSleep";
+  }
+  // Pre-lock deferred power-key sleep state machine (elden Plan A): defer -> ack, watchdog fallback, double-press cancel
+  {
+    Config cfg{};
+    cfg.act = true;
+    cfg.powerKey = true;
+    Engine e(cfg);
+    Inputs in{};
+    in.screen = Screen::on;
+    in.sleepOn = true;
+    in.sleepDeferMs = 4000;
+    Actions out;
+    const char *why = "";
+
+    // 1. Power press with defer armed -> Kind::deferSleep(1), tickMs <= 4000
+    assert(e.powerKey(in, 90, out, &why, 10000) == Key::sleep);
+    assert(str(out) == "deferSleep:1");
+    assert(e.deferPendingSeq() == 1);
+    assert(e.tickMs(in, 10000) == 4000);
+    assert(e.tickMs(in, 13000) == 1000);
+
+    // 2. Stale ack ignored, matching ack fires kIOPMSleepNow immediately
+    Actions ackOut;
+    assert(!e.ackDeferredSleep(99, ackOut, &why));
+    assert(e.deferPendingSeq() == 1);
+    assert(e.ackDeferredSleep(1, ackOut, &why));
+    assert(str(ackOut) == "root:kIOPMSleepNow");
+    assert(e.deferPendingSeq() == 0);
+    assert(e.tickMs(in, 13000) == 0);
+
+    // 3. Watchdog timeout fallback when userspace hangs
+    out = {};
+    assert(e.powerKey(in, 90, out, &why, 20000) == Key::sleep);
+    assert(str(out) == "deferSleep:2");
+    Actions early = e.step(in, 23999);
+    assert(str(early).find("kIOPMSleepNow") == std::string::npos);
+    assert(e.deferPendingSeq() == 2);
+    Actions expired = e.step(in, 24000);
+    assert(str(expired).find("root:kIOPMSleepNow") != std::string::npos);
+    assert(e.deferPendingSeq() == 0);
+
+    // 4. Rapid double-press cancels deferred sleep cleanly
+    out = {};
+    assert(e.powerKey(in, 90, out, &why, 30000) == Key::sleep);
+    assert(str(out) == "deferSleep:3");
+    out = {};
+    assert(e.powerKey(in, 90, out, &why, 30500) == Key::wakeDisplay);
+    assert(str(out) == "user");
+    assert(e.deferPendingSeq() == 0);
+    // Late ack for cancelled seq=3 must be ignored
+    ackOut = {};
+    assert(!e.ackDeferredSleep(3, ackOut, &why));
+    assert(ackOut.n == 0);
+
+    // 5. Defer disabled (0) keeps stock immediate kIOPMSleepNow
+    in.sleepDeferMs = 0;
+    out = {};
+    assert(e.powerKey(in, 90, out, &why, 40000) == Key::sleep);
+    assert(str(out) == "root:kIOPMSleepNow");
+    assert(e.deferPendingSeq() == 0);
+  }
   return 0;
 }

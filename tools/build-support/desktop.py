@@ -23,7 +23,7 @@ BUNDLE = 'TurnipMetal.bundle'
 # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
 # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
 PROJECT_MOUNTS = (
-    'Library/Application Support/ErhaiStatus',
+    *(() if os.environ.get('ERHAI_BOARD') == 'elden' else ('Library/Application Support/ErhaiStatus',)),
     'Library/Application Support/onepluspad-2pro-macos',
     'Library/Firmware/Adreno830',
     'Library/Firmware/Sm8750Video',
@@ -140,9 +140,10 @@ def video_firmware():
 def display_override(work):
     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
     driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
-    display = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['display']
-    width, height = display['panel']['active']
+    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
+    display = tomllib.loads((PROJECT / f'boards/{board_name}/board.toml').read_text())['display']
     hidpi = display['hidpi']
+    width, height = display['panel']['active'] if os.environ.get('ELDEN_HIDPI_PORTRAIT') == '1' else (hidpi.get('native_active') or display['panel']['active'])
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
     modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
              for pct in hidpi['scales_percent']]
@@ -180,8 +181,15 @@ def desktop_recipe(output, recipe, work, development=False):
     for file, mode in rot_entries:
         add(file, str(file.relative_to(rot)), mode=mode)
     utilities = output / 'utilities/install'
+    elden_skip = {
+        'Library/LaunchAgents/org.erhai.osk.plist',
+        'Library/LaunchAgents/org.erhai.status.plist',
+    } if os.environ.get('ERHAI_BOARD') == 'elden' else set()
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
-        add(file, str(file.relative_to(utilities)), mode=mode)
+        rel_util = str(file.relative_to(utilities))
+        if rel_util in elden_skip:
+            continue
+        add(file, rel_util, mode=mode)
     for src, target in firmware_entries():
         add(src, target)
     add(*touch_firmware())
@@ -199,9 +207,10 @@ def desktop_recipe(output, recipe, work, development=False):
     add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
     add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
     add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
-    # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
-    add(PROJECT / 'boards/erhai/status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
-    add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
+    if os.environ.get('ERHAI_BOARD') != 'elden':
+        # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
+        add(PROJECT / 'boards/erhai/status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
+        add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
     add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)

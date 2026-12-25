@@ -758,7 +758,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
 {
   (void)outError;
   CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
+#ifdef ERHAI_BOARD_ELDEN
+  if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"Lenovo Legion Y700 Gen 4";
+#else
   if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"OnePlus Pad 2 Pro";
+#endif
   if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
     p.transportType = @(_transportType);
   if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
@@ -868,8 +872,13 @@ static const ErhaiDeviceSpec kDevices[] = {
 {
   (void)outError;
   CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
+#ifdef ERHAI_BOARD_ELDEN
+  if ([properties containsObject:CMIOExtensionPropertyProviderName]) p.name = @"Legion Y700 Camera";
+  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"Lenovo";
+#else
   if ([properties containsObject:CMIOExtensionPropertyProviderName]) p.name = @"Erhai Camera";
   if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"OnePlus Pad 2 Pro";
+#endif
   return p;
 }
 

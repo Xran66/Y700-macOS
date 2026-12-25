@@ -16,7 +16,8 @@ import tomllib
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-BOARD = ROOT / "boards/erhai"
+BOARD_NAME = os.environ.get("ERHAI_BOARD", "erhai")
+BOARD = ROOT / f"boards/{BOARD_NAME}"
 ADT = ROOT / "boot/adt"
 BASE_ARGS = "-v pstore-console=0xAFFFA0000 pstore-console-size=0x40000"
 # The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
@@ -40,7 +41,7 @@ def abl_dtb(path, work, splash_region):
 def board_dts():
     """The board DTS with a placeholder memory node: DarwinLoader sets the RAM properties of /chosen from ABL's live
     device tree at boot."""
-    template = (BOARD / "erhai.dts").read_text()
+    template = (BOARD / f"{BOARD_NAME}.dts").read_text()
     marker = "/* XNU_RAM_REG */"
     node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
     if node is None or template.count(marker) != 1:
@@ -60,7 +61,7 @@ def board_dtb(work, output):
 def loader_shim(work, fd_size, appended_bytes):
     """The loader that starts the FD; it encodes the FD's size and that of a payload appended to it."""
     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
-    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())["erhai"]
+    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD_NAME]
     watchdog = SimpleNamespace(ramoops_base=config["ramoops_base"], bark=30000, bite=32000,
                                sequence="bark,bite,control,ping")
     return tools["shim"](work, fd_size, config, watchdog, main=ROOT / "boot/darwin/shim.c", appended_bytes=appended_bytes)

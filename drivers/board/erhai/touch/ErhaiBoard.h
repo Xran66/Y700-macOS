@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// sm8750-erhai.dts and drivers/input/touchscreen/nt36536 at linux-sm8750
-// 658c139dd9f3f51acd019545febb65f7a7956be2. GPIO SPI uses the SE4 pins in mode 0.
+// TB322FC / elden Novatek NT36536 SPI touch (GPIO 48..51, IRQ 162, panelReset 98, 1904x3040 portrait).
 #pragma once
 #include <stdint.h>
 namespace erhai {
 constexpr uint32_t tlmm = 0xf100000, stride = 0x1000;
 constexpr unsigned miso = 48, mosi = 49, clk = 50, cs = 51, irq = 162;
-constexpr unsigned panelReset = 98, spiMaxHz = 12000000;
-constexpr int width = 2400, height = 3392;
-constexpr char firmwarePath[] = "/Library/Firmware/novatek/nt36536-xn242.bin";
-constexpr unsigned imageSize = 258048;
+constexpr unsigned panelReset = 98, spiMaxHz = 10000000;
+constexpr int width = 1904, height = 3040;
+constexpr char firmwarePath[] = "/Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin";
+constexpr unsigned imageSize = 253952;
 constexpr uint8_t digest[] = {
-    0x3e,0x35,0x96,0x89,0x59,0x75,0xb2,0x84,0x59,0xb1,0x93,0x7e,0xa3,0x5c,0x81,0x9b,
-    0x96,0x38,0x6b,0x82,0xcb,0xdc,0xc9,0xc6,0x15,0x92,0xaf,0x84,0x88,0xdb,0x70,0x2b
+    0x41, 0x32, 0x16, 0xd0, 0xe8, 0x73, 0x80, 0x78, 0x41, 0x4f, 0xa6, 0x81, 0x26, 0x24, 0x39, 0xab, 0x6d, 0x1c, 0x18, 0x1f, 0x02, 0x97, 0x42, 0x15, 0xe0, 0x39, 0x4f, 0x10, 0x2f, 0xcc, 0x08, 0xdc
 };
 }

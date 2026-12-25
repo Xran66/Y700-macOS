@@ -55,7 +55,8 @@ def revision():
 def firmware():
     uefi = tomllib.loads((ROOT / 'pins/firmware.lock.toml').read_text())
     loader = f"DarwinBoot {DARWINBOOT[:12]} / UEFI {uefi['tree'][0]['commit'][:12]}"
-    values = {'system-firmware-version': f'{NAME} {version()} ({revision()})',
+    fw_name = 'legion-y700-gen4-macos' if os.environ.get('ERHAI_BOARD') == 'elden' else NAME
+    values = {'system-firmware-version': f'{fw_name} {version()} ({revision()})',
               'firmware-version': loader}
     if any(len(v.encode()) >= 128 for v in values.values()):
         raise ValueError('Firmware identity exceeds the XNU 128-byte buffer')

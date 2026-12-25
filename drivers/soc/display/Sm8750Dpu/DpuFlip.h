@@ -547,7 +547,7 @@ class Flipper {
   Latch flushCombined(const Target *baseNext, const cursor::Target *curNext, int nextBaseSlot = -1, int nextCurSlot = -1)
   {
     const uint32_t baseFlush = baseNext ? path.flushMask : 0u;
-    const uint32_t curFlush = (curNext && cursorReady) ? cursor::flushMask(cursorProgrammed, cursorProgrammedValid, *curNext) : 0u;
+    const uint32_t curFlush = (curNext && cursorReady) ? cursor::flushMask(cursorProgrammed, cursorProgrammedValid, *curNext, cursorDefaults.singlePair) : 0u;
     const uint32_t mask = baseFlush | curFlush;
     if (!mask) {
       Latch l{};
@@ -1080,7 +1080,7 @@ class Flipper {
     ++st.cursorCleans;
     const uint32_t iova = smmu::cursorSlotIova(unsigned(cs)) + uint32_t(c.offset);
     out.target = cursor::plan(iova, uint32_t(c.rowBytes), uint32_t(c.width), uint32_t(c.height), c.panelX, c.panelY,
-                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels);
+                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels, cursorDefaults.singlePair);
     out.apply = true;
     out.slot = out.target.visible() ? cs : -1;
     return kSm8750DpuFlipShown;

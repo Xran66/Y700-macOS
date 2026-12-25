@@ -342,7 +342,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
   wmiPut(cfg, 43, kWmiCfgFlag1);
   wmiPut(cfg, 53, kWmiCfgUsePdevId);
   wmiPut(cfg, 56, kWmiCfgPeerMapUnmapVersion);
-  wmiPut(cfg, 67, kWmiCfgFlags2);
+  // TB322FC (elden r55/r98): flags2 = CALC_NEXT_DTIM(1<<9) | PEER_METADATA_V1B(2<<4), hostSvc = REG_CC_EXT(1<<4)
+  wmiPut(cfg, 67, (1u << 9) | (2u << 4));
+  wmiPut(cfg, 68, 1u << 4);
 }
 
 // The initialisation command: the fixed structure (its host interface versions are all zero, which is what this firmware's own
@@ -450,6 +452,8 @@ inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t 
       wmiPut(entry + 4, 1, chains ? chains : 1);
       wmiPut(entry + 4, 2, chains ? chains : 1);
     }
+  // TB322FC (elden r55): trailing empty array TLV on VDEV_CREATE
+  (void)wmiTlv(w, kWmiTagArrayStruct, 0);
   return wmiEnd(w);
 }
 

@@ -757,6 +757,7 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
   IOReturn result = kIOReturnUnsupported;
   if (flipFunction(name, p1, p2, &result)) return result;
   if (vsyncFunction(name, p1, &result)) return result;
+  if (dpOutFunction(name, p1, &result)) return result;
   if (name && name->isEqualTo(kSm8750DpuScanoutFunction))
     return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));
   if (name && name->isEqualTo("IOPlatformSleepAction")) {
@@ -797,7 +798,7 @@ void Sm8750Dpu::run()
   reportClocks(s.clocks);
   if (s.clocks.readable) {
     stage(2, "MDSS, DPU and DSI registers (read only)");
-    surveyDpu(s, load);
+    surveyDpu(s, load, [](const char *blk) { note("survey step: %s", blk); });
     reportTop(s);
     reportPipes(s);
     reportCtls(s);

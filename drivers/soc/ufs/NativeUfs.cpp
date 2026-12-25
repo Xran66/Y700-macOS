@@ -1742,6 +1742,123 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
   hostHoldSet (false);
   return ok ? 0 : EIO;
 }
+
+// ---- Leased macos_esp on-device OTA access (EldenEspOta) ------------------------------------------------------------
+// Strictly confined to LUN0 GPT partition "macos_esp" with LBA >= 6,000,000 (above protected sda1..sda15).
+// Fail-closed Read-Only by default; root writes machdep.elden_esp_rw_lease = 1..180 (seconds) to open a timed RW lease.
+static uint64_t gEspLeaseDeadlineTicks = 0;
+static void (*gEspLeaseNotify) (void) = nullptr;
+
+extern "C" int native_ufs_esp_rw_active (void)
+{
+  if (!layoutReady () || !gHost.ready || gAllowedEsp.first < kEldenEspMinSafeLba) return 0;
+  uint64_t dl = __atomic_load_n (&gEspLeaseDeadlineTicks, __ATOMIC_ACQUIRE);
+  if (!dl) return 0;
+  if (mach_absolute_time () < dl) return 1;
+  __atomic_compare_exchange_n (&gEspLeaseDeadlineTicks, &dl, 0ULL, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  return 0;
+}
+
+extern "C" int native_ufs_esp_bounds (uint64_t *firstLba, uint64_t *blocks)
+{
+  if (!layoutReady () || !gHost.ready || gAllowedEsp.first < kEldenEspMinSafeLba || gAllowedEsp.last < gAllowedEsp.first) return 0;
+  if (firstLba) *firstLba = gAllowedEsp.first;
+  if (blocks) *blocks = gAllowedEsp.last - gAllowedEsp.first + 1ULL;
+  return 1;
+}
+
+extern "C" void native_ufs_esp_set_notify (void (*fn) (void))
+{
+  __atomic_store_n (&gEspLeaseNotify, fn, __ATOMIC_RELEASE);
+}
+
+extern "C" int native_ufs_esp_read (uint64_t rel, uint32_t blocks, void *dst)
+{
+  if (!layoutReady () || !gHost.ready || !dst || !blocks || gAllowedEsp.first < kEldenEspMinSafeLba) return 0;
+  const uint64_t total = gAllowedEsp.last - gAllowedEsp.first + 1ULL;
+  if (rel >= total || blocks > total - rel) return 0;
+  uint64_t lba = gAllowedEsp.first + rel;
+  uint8_t *out = static_cast<uint8_t *> (dst);
+  while (blocks) {
+    const uint32_t chunk = blocks > (kXferMax / 4096U) ? (kXferMax / 4096U) : blocks;
+    if (hostRead4k (0, lba, chunk, out) != kIOReturnSuccess) return 0;
+    out += uint64_t (chunk) * 4096ULL;
+    lba += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_esp_write (uint64_t rel, uint32_t blocks, const void *src)
+{
+  if (!native_ufs_esp_rw_active () || !src || !blocks) return 0;
+  const uint64_t total = gAllowedEsp.last - gAllowedEsp.first + 1ULL;
+  if (rel >= total || blocks > total - rel) return 0;
+  uint64_t lba = gAllowedEsp.first + rel;
+  if (lba < kEldenEspMinSafeLba || !gAllowedEsp.contains (lba, blocks)) return 0;
+  const uint8_t *in = static_cast<const uint8_t *> (src);
+  while (blocks) {
+    const uint32_t chunk = blocks > (kXferMax / 4096U) ? (kXferMax / 4096U) : blocks;
+    if (!native_ufs_esp_rw_active ()) return 0;
+    if (hostWrite4k (0, lba, chunk, in, true) != kIOReturnSuccess) return 0;
+    in += uint64_t (chunk) * 4096ULL;
+    lba += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_esp_sync (void)
+{
+  if (!native_ufs_esp_rw_active ()) return 1;
+  return hostSyncCache () == kIOReturnSuccess ? 1 : 0;
+}
+
+static int sysctlEspRwLease (struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int rem = 0;
+  const uint64_t dl = __atomic_load_n (&gEspLeaseDeadlineTicks, __ATOMIC_ACQUIRE);
+  const uint64_t now = mach_absolute_time ();
+  if (dl > now) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds (dl - now, &ns);
+    rem = int ((ns + 999999999ULL) / 1000000000ULL);
+    if (rem > 180) rem = 180;
+  }
+  const int err = sysctl_handle_int (oidp, &rem, 0, req);
+  if (err || !req->newptr) return err;
+  if (rem < 0 || rem > 180) return EINVAL;
+  if (rem == 0) {
+    __atomic_store_n (&gEspLeaseDeadlineTicks, 0ULL, __ATOMIC_RELEASE);
+    IOLog ("EldenEspOta: RW lease revoked (locked RO)\n");
+  } else {
+    if (!layoutReady () || !gHost.ready || gAllowedEsp.first < kEldenEspMinSafeLba) return ENXIO;
+    uint64_t newDl = 0;
+    clock_interval_to_deadline (uint32_t (rem), kSecondScale, &newDl);
+    __atomic_store_n (&gEspLeaseDeadlineTicks, newDl, __ATOMIC_RELEASE);
+    IOLog ("EldenEspOta: RW lease armed for %d s on macos_esp LBA %llu..%llu\n", rem, gAllowedEsp.first, gAllowedEsp.last);
+  }
+  if (auto *fn = __atomic_load_n (&gEspLeaseNotify, __ATOMIC_ACQUIRE)) fn ();
+  return 0;
+}
+
+static void registerEspRwLease (void)
+{
+  static bool registered = false;
+  if (registered) return;
+  registered = true;
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "elden_esp_rw_lease";
+  oid.oid_handler = sysctlEspRwLease;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "Root-only macos_esp RW lease timer in seconds (0=RO, 1..180=timed RW)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid (&oid);
+}
+
 static void registerFaultTest (void)
 {
   static struct sysctl_oid oid;
@@ -1824,6 +1941,7 @@ bool NativeUfs::startRoot (IOService *provider)
   native_ufs_root_step = 3;
   gAllowedData = layout.macos;
   gAllowedNvram = layout.nvram;
+  gAllowedEsp = layout.esp;
   gStoreGeometry = { layout.gptEntriesLba, layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount };
   if (!IOService::start (provider)) {
     rootDiagnosticFailure ("IOService start failed");
@@ -1832,12 +1950,18 @@ bool NativeUfs::startRoot (IOService *provider)
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
   IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
   IOLog ("NativeUfs: boot guard partition %s: LBA %llu..%llu\n", BOOT_GUARD_PART_NAME, layout.nvram.first, layout.nvram.last);
+  if (layout.esp.first >= kEldenEspMinSafeLba) {
+    registerEspRwLease ();
+    IOLog ("EldenEspOta: macos_esp LBA %llu..%llu (%llu MiB, default RO, lease=machdep.elden_esp_rw_lease)\n",
+           layout.esp.first, layout.esp.last, ((layout.esp.last - layout.esp.first + 1ULL) * 4096ULL) >> 20);
+  }
   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1
   return true;
 }
 
 void NativeUfs::stop (IOService *provider)
 {
+  __atomic_store_n (&gEspLeaseDeadlineTicks, 0ULL, __ATOMIC_RELEASE);
   hostCpuQosQuiesce ();
   hostAsyncDisarmTimeout ();
   if (fPowerJoined) {

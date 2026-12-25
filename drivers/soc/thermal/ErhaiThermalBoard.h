@@ -16,8 +16,9 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
 //  XO: passive 88/8 C on both clusters and the GPU from state 5, 90/10 C on both clusters, hot 100 C, poll 5 s
 //  (sm8750-erhai.dts 768-822, the stock sys-therm-0 zone).
 struct Trip { int milliC, hystMilliC; };
-constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};
-constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};
+// Adapted for 8.8-inch Lenovo Legion Y700 Gen 4 (TB322FC / elden): 13.2-inch erhai 118C passive lets die hit HW reset.
+constexpr Trip tsensHot{110000, 5000}, cpuPassive{85000, 5000}, gpuPassive{85000, 5000};
+constexpr Trip xoPassive0{52000, 4000}, xoPassive1{56000, 4000}, xoHot{75000, 0};
 constexpr int criticalMilliC = 125000;
 // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
 constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;

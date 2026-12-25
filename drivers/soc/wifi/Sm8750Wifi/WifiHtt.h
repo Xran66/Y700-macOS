@@ -201,7 +201,8 @@ inline void httFill(HttRx &rx)
 inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing &r)
 {
   using namespace httdetail;
-  const uint32_t bytes = kHttSrngSetupWords * 4;
+  // TB322FC (elden) amss20.bin expects 56-byte htt_srng_setup (word 13 = 0).
+  const uint32_t bytes = (kHttSrngSetupWords + 1) * 4;
   if (!at || capacity < bytes || !r.planned) return 0;
   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
   put32(at + 0, kHttMsgSrngSetup | (r.radio & 0xffu) << 8 | (r.htt & 0xffu) << 16 | (r.kind & 0xffu) << 24);

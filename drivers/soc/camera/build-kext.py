@@ -17,7 +17,8 @@ def build(recipe, package, glue, generated, output):
     output.mkdir(parents=True, exist_ok=True)
     ccache = '/usr/bin/ccache'
     objects=[]
-    for file in (source/'Sm8750Camera.cpp', Path(glue).resolve()):
+    cam_cpp = source / ('EldenCamera.cpp' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Sm8750Camera.cpp')
+    for file in (cam_cpp, Path(glue).resolve()):
         obj=output/(file.stem+'.o')
         args=iter(record['arguments']); command=[ccache] if os.access(ccache, os.X_OK) else []
         for arg in args:

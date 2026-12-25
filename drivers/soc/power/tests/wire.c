@@ -54,5 +54,22 @@ int main(void)
     pbat_put32(r+524, 12); pbat_put32(r+20, 0);
     assert(erhai_source_pdos(r, 528, pdos) == 0);
     puts("PASS board frame validation, scalar and SET correlation, OPLUS source PDOs");
+
+    /* WLS GET (0x34) short-edge reply must pass wire filter without incrementing ignored */
+    {
+        PbmState wb;
+        erhai_battery_init(&wb);
+        wb.cursor = PbmWlsOnline;
+        wb.in_flight = 1;
+        uint8_t wr[PBM_REQUEST_BYTES] = {0};
+        pbat_put32(wr, PBM_OWNER);
+        pbat_put32(wr + 4, PBM_TYPE_REQUEST);
+        pbat_put32(wr + 8, PBM_OP_WLS_GET);
+        pbat_put32(wr + 12, 0);
+        pbat_put32(wr + 16, 1);
+        pbat_put32(wr + 20, 0);
+        assert(erhai_battery_receive(&wb, wr, sizeof wr) == PbmAnswer);
+        assert(wb.ignored == 0 && wb.value[PbmWlsOnline] == 1);
+    }
     return 0;
 }

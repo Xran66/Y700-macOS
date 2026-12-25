@@ -147,7 +147,7 @@ struct DpStats {
 };
 
 struct Dp {
-  CeRing tcl, txComp, reo, reoExc, rel3, idle, linkReturn;
+  CeRing tcl, txComp, tcl1, txComp1, tcl2, txComp2, reo, reoExc, rel3, idle, linkReturn;
   uint8_t *linkVa = nullptr;
   uint64_t linkBus = 0;
   uint32_t linkDescs = 0;
@@ -238,11 +238,26 @@ inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
 inline uint32_t rbmOf(const uint8_t *e) { return (get32(e + 4) >> 8) & 0xfu; }
 inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
 
+// WCN7861 idle-link cookie layout (matches idle-list population):
+//   cookie = (((index / 32) + 0x400) << 9) | (index & 31)
+inline bool decodeLinkCookie(uint32_t cookie, uint32_t linkDescs, uint32_t &indexOut)
+{
+  const uint32_t page = cookie >> 9;
+  if (page < 0x400u) return false;
+  const uint32_t slot = cookie & 0x1ffu;
+  if (slot >= 32u) return false;
+  const uint32_t index = (page - 0x400u) * 32u + slot;
+  if (index >= linkDescs) return false;
+  indexOut = index;
+  return true;
+}
+
 inline bool isOwnedLinkDesc(const Dp &dp, const uint8_t *e)
 {
   if (!(get32(e + 28) & kDpReoBufTypeLinkDesc) || !dp.linkVa) return false;
-  const uint32_t index = cookieOf(e);
-  return index < dp.linkDescs && rbmOf(e) == kDpRbmIdleDescDev0 &&
+  uint32_t index = 0;
+  if (!decodeLinkCookie(cookieOf(e), dp.linkDescs, index)) return false;
+  return rbmOf(e) == kDpRbmIdleDescDev0 &&
          addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
 }
 
@@ -263,8 +278,9 @@ inline bool reoExcPending(const Dp &dp)
 inline bool isOwnedLinkAddr(const Dp &dp, const uint8_t *bufAddr)
 {
   if (!dp.linkVa || !bufAddr) return false;
-  const uint32_t index = cookieOf(bufAddr);
-  return index < dp.linkDescs && rbmOf(bufAddr) == kDpRbmIdleDescDev0 &&
+  uint32_t index = 0;
+  if (!decodeLinkCookie(cookieOf(bufAddr), dp.linkDescs, index)) return false;
+  return rbmOf(bufAddr) == kDpRbmIdleDescDev0 &&
          addrOf(bufAddr) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
 }
 
@@ -273,7 +289,9 @@ inline uint32_t countOwnedLinkChain(const Dp &dp, const uint8_t *firstBufAddr)
 {
   auto nextOf = [&](const uint8_t *p) -> const uint8_t * {
     if (!p || !isOwnedLinkAddr(dp, p)) return nullptr;
-    return dp.linkVa + uint64_t(cookieOf(p)) * kDpLinkDescBytes + kDpLinkNextAt;
+    uint32_t index = 0;
+    if (!decodeLinkCookie(cookieOf(p), dp.linkDescs, index)) return nullptr;
+    return dp.linkVa + uint64_t(index) * kDpLinkDescBytes + kDpLinkNextAt;
   };
   const uint8_t *slow = firstBufAddr;
   const uint8_t *fast = nextOf(firstBufAddr);
@@ -328,12 +346,19 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
   renew(dp);
   dp.rx = rx;
   uint64_t pointersBus = 0;
-  uint8_t *pointers = arenaAlloc(arena, 4 * 8, &pointersBus);
+  uint8_t *pointers = arenaAlloc(arena, 4 * 16, &pointersBus);
   if (!pointers) return false;
   uint32_t index = 0;
   if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
       !plan(dp.txComp, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0, kDpWbm2Sw0R2, kDpRingIdWbm2Sw0, pointers,
             pointersBus, index) ||
+      !plan(dp.tcl1, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 0x78, kDpTcl1R2 + 8, 0, pointers, pointersBus, index) ||
+      !plan(dp.txComp1, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 4 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 4 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 4, pointers, pointersBus, index) ||
+      !plan(dp.tcl2, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 2 * 0x78, kDpTcl1R2 + 2 * 8, 0, pointers, pointersBus,
+            index) ||
+      !plan(dp.txComp2, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 2 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 2 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 2, pointers, pointersBus, index) ||
       !plan(dp.reo, arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0, kDpReo2Sw1R2, kDpRingIdReo2Sw1, pointers, pointersBus,
             index) ||
       !plan(dp.reoExc, arena, kDpReoExcEntries, kDpReoEntryWords, kDpReo2Sw0R0, kDpReo2Sw0R2, kDpRingIdReo2Sw0, pointers,
@@ -341,7 +366,7 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
       !plan(dp.rel3, arena, kDpRelEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride,
             kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 3, pointers, pointersBus, index) ||
       !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index) ||
-      !plan(dp.linkReturn, arena, kDpLinkReturnEntries, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 0, pointers,
+      !plan(dp.linkReturn, arena, 128, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 121, pointers,
             pointersBus, index))
     return false;
   dp.linkDescs = kDpIdleEntries - 1;
@@ -431,16 +456,27 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
   dp.rxInContinuation = false;
   dp.rxAmsduActive = false;
   dp.rxAmsduMpdu = DpMpduMeta{};
-  for (uint32_t block = 0; block < kDpBlocks; ++block) {
-    if (block > lastBlock) return;
+  const uint32_t order[kDpBlocks] = {kDpBlockProbe, kDpBlockIdle, kDpBlockTcl, kDpBlockTxComp, kDpBlockReo,
+                                     kDpBlockReoExc, kDpBlockRel, kDpBlockReoSetup};
+  for (uint32_t position = 0; position < kDpBlocks; ++position) {
+    const uint32_t block = order[position];
+    if (position > lastBlock) return;
     trace(block);
     switch (block) {
     case kDpBlockProbe:
       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
       dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
       break;
-    case kDpBlockTcl: programRing(dp.writes, io, dp.tcl, true, {}); break;
-    case kDpBlockTxComp: programRing(dp.writes, io, dp.txComp, false, completed); break;
+    case kDpBlockTcl:
+      programRing(dp.writes, io, dp.tcl, true, {});
+      programRing(dp.writes, io, dp.tcl1, true, {});
+      programRing(dp.writes, io, dp.tcl2, true, {});
+      break;
+    case kDpBlockTxComp:
+      programRing(dp.writes, io, dp.txComp, false, completed);
+      programRing(dp.writes, io, dp.txComp1, false, completed);
+      programRing(dp.writes, io, dp.txComp2, false, completed);
+      break;
     case kDpBlockReo: programRing(dp.writes, io, dp.reo, false, received); break;
     case kDpBlockReoExc: programRing(dp.writes, io, dp.reoExc, false, refused); break;
     case kDpBlockRel: programRing(dp.writes, io, dp.rel3, false, refused); break;
@@ -451,7 +487,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
         uint8_t *e = dp.idle.va + i * dp.idle.words * 4;
         const uint64_t bus = dp.linkBus + uint64_t(i) * kDpLinkDescBytes;
         put32(e, uint32_t(bus & 0xffffffffu));
-        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
+        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | ((((i / 32u) + 0x400u) << 9) | (i & 31u)) << 12);
       }
       dp.idle.ours = dp.linkDescs;
       dmaWmb();
@@ -477,7 +513,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
     }
     default: break;
     }
-    dp.blocksDone = block + 1;
+    dp.blocksDone = position + 1;
   }
   dp.programmed = true;
 }
@@ -570,10 +606,11 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
     } else {
       ++dp.st.txOtherRelease;
     }
-    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
-      dp.tx[cookie].busy = false;
-      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
-      dp.freeTx = cookie;
+    if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) {
+      const uint32_t idx = cookie - 1u;
+      dp.tx[idx].busy = false;
+      dp.tx[idx].nextFree = uint16_t(dp.freeTx);
+      dp.freeTx = idx;
     } else ++dp.st.txBadCookie;
     r.ours = (r.ours + 1) % r.entries;
     moved = true;
@@ -648,11 +685,11 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
+  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);
   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
   put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
-  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
+  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | ((dp.pdevId & 0x3u) << kDpTclPmacShift) | (dp.vdevId & 0xffu) << kDpTclVdevShift);
   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
   put32(e + 28, 0);
   r.ours = (r.ours + 1) % r.entries;
@@ -1071,7 +1108,11 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
         continue;
       }
       ++dp.st.excLinks;
-      const uint32_t index = cookieOf(e);
+      uint32_t index = 0;
+      if (!decodeLinkCookie(cookieOf(e), dp.linkDescs, index)) {
+        ++dp.st.excLinkForeign;
+        continue;
+      }
       const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
       for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
         const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
@@ -1176,7 +1217,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
         bool contFirst = false;
         bool contPoisoned = false;
         for (uint32_t hop = 0; hop < ownedChain; ++hop) {
-          const uint32_t index = curHi >> 12;
+          uint32_t index = 0;
+          if (!decodeLinkCookie(curHi >> 12, dp.linkDescs, index)) break;
           const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
           const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
           const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);

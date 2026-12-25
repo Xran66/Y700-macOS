@@ -47,4 +47,6 @@ bool ampsProbe();
 int ampsOn(void *);
 int ampsOff(void *);
 bool tdmPins(bool enable);
+unsigned eldenAudioMode();
+unsigned eldenAudioAtten();
 }

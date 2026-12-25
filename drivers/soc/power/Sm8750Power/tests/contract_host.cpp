@@ -306,4 +306,24 @@ static void asynchronousNonPd() {
     uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
     assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
 }
-int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
+static void dualConnectorDrain() {
+    Ppm p; p.connectorCount=2; for(int i=0;i<60 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
+    assert(p.c.valid && p.c.status_valid && p.c.cap_connectors==2 && p.c.last_error==SM8750_CONTRACT_OK);
+    auto gen=p.c.generation; auto seq=p.c.seq;
+    // Sibling port (connector 2) changes: must drain GET_CONNECTOR_STATUS(2) + ACK without breaking connector 1
+    uint8_t notify[24]={0}; sm8750_contract_put32(notify,SM8750_CONTRACT_OWNER);
+    sm8750_contract_put32(notify+4,1); sm8750_contract_put32(notify+8,SM8750_CONTRACT_NOTIFY);
+    p.cciConnector=2;
+    assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
+    for(int i=0;i<30 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
+    assert(p.c.stage==Sm8750ContractIdle && p.cciConnector==0 && p.c.other_connector==0);
+    assert(p.c.valid && p.c.status_valid && p.c.connected && p.c.generation==gen && p.c.seq==seq);
+    assert(p.c.last_error==SM8750_CONTRACT_OK && p.c.failures==0 && p.connectorAcks>=1);
+    // Out-of-range connector 3 (> cap_connectors=2) must still fail with SM8750_CONTRACT_CCI
+    p.cciConnector=3;
+    assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
+    assert(p.step()==-1 && p.c.last_error==SM8750_CONTRACT_CCI);
+}
+
+int main() {
+    dualConnectorDrain(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }

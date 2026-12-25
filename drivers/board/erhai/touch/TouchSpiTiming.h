@@ -51,4 +51,29 @@ inline uint8_t spiReadByte(Ops &ops) {
     return rx;
 }
 
+// Fast pure-TX half-cycle ticks for bulk firmware upload (backed by hardware dual-partition CRC-32
+// verification with automatic safe-speed fallback). At 19.2 MHz cntfrq, 1 tick = 52.08 ns (>= 50 ns
+// for 10 MHz NT36536 SPI write); at higher cntfrq, ceil(cntfrq * halfCycleNs / 1e9) without +1 margin.
+inline uint64_t spiFastTxHalfCycleTicks(uint64_t cntfrqHz, unsigned spiMaxHz) {
+    if (!cntfrqHz || !spiMaxHz) return 1ULL;
+    const uint64_t halfCycleNs = (500000000ULL + spiMaxHz - 1ULL) / spiMaxHz;
+    if (cntfrqHz > (UINT64_MAX - 999999999ULL) / halfCycleNs) return 1ULL;
+    const uint64_t ticks = (cntfrqHz * halfCycleNs + 999999999ULL) / 1000000000ULL;
+    return ticks ? ticks : 1ULL;
+}
+
+// Dynamic trim-ID readiness polling: replaces fixed 500 ms sleep after wake/reset while keeping
+// a >= 500 ms total retry budget so cold panel power-on still settles safely.
+template <typename ProbeFn, typename SleepFn, typename AbortFn>
+inline bool pollTrimReady(unsigned initialDelayMs, unsigned retryDelayMs, unsigned maxAttempts,
+                          ProbeFn &&probe, SleepFn &&sleepMs, AbortFn &&aborted) {
+    if (initialDelayMs) sleepMs(initialDelayMs);
+    for (unsigned attempt = 0; attempt < maxAttempts; ++attempt) {
+        if (aborted()) return false;
+        if (probe(attempt)) return true;
+        if (attempt + 1 < maxAttempts && retryDelayMs) sleepMs(retryDelayMs);
+    }
+    return false;
+}
+
 }  // namespace erhaitouch

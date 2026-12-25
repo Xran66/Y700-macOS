@@ -1,0 +1,627 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Machine-readable Pitfall-to-Guard Registry (Docs-as-Code).
+# Every real-hardware pitfall MUST be registered here and mapped to concrete
+# automated checks so AI agents & contributors never miss rules buried in prose.
+# Validated by scripts/check_docs_and_pitfalls.py & CI.
+
+[meta]
+active_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+keyboard_version = "3.4"
+sip_expected_hex = "0x6f"
+
+[[pitfalls]]
+id = 1
+workspace_ids = [1]
+severity = "P0"
+subsystem = "display_touch"
+summary = "native-gop-display-builtin=0 breaks WindowServer direct-touch routing"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_builtin_zero_with_touch",
+]
+
+[[pitfalls]]
+id = 2
+workspace_ids = [2]
+severity = "P1"
+subsystem = "power_wake"
+summary = "Idle display sleep leaves black screen without wake driver or keep-awake"
+enforcement = "script_and_live"
+guards = [
+  "tablet_selfcheck.py::chunk:DISP_PWR",
+  "tablet_selfcheck.py::chunk:CAFF",
+  "verify_release.py::check_policy_sleep_transition_guard",
+]
+
+[[pitfalls]]
+id = 3
+workspace_ids = [3]
+severity = "P0"
+subsystem = "watchdog"
+summary = "erhai-boot-guard < 180 (or 180 during unclean fsck) trips hardware watchdog"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "tablet_selfcheck.py::token:--sync",
+]
+
+[[pitfalls]]
+id = 4
+workspace_ids = [4]
+severity = "P0"
+subsystem = "usb_enum"
+summary = "sm8750-usb-cold-steps must be 0x15 (enable rails, forbid bit 1 kStepRepeater)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_usb_repeater_bit1",
+]
+
+[[pitfalls]]
+id = 5
+workspace_ids = [5]
+severity = "P0"
+subsystem = "wifi"
+summary = "WCN7851 Wi-Fi requires all 6 Lenovo firmware pins and 11 TB322FC protocol patches"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_leaked_oneplus_firmware",
+  "tablet_selfcheck.py::chunk:FAULTS",
+]
+
+[[pitfalls]]
+id = 6
+workspace_ids = [6]
+severity = "P1"
+subsystem = "edl_9008"
+summary = "TB322FC enters EDL 9008 by holding ONLY Vol+ on long-edge USB-C after full power-off"
+enforcement = "operational_manual"
+guards = []
+
+[[pitfalls]]
+id = 7
+workspace_ids = [7]
+severity = "P2"
+subsystem = "flashing"
+summary = "USB hubs cause bulk write I/O errors; verify esp.fat payload matches gated BOOT.BIN"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_esp_fat_boot_bin",
+  "test_verify_release.py::test_esp_fat_gate_matches_and_blocks_stale_boot_bin",
+  "test_verify_release.py::test_flash_and_restore_scripts_enforce_esp_fat_and_gpt_support",
+]
+
+[[pitfalls]]
+id = 8
+workspace_ids = [8]
+severity = "P0"
+subsystem = "touch_rotation"
+summary = "Never call pat_rotate()/pat_latch() on finger contacts in Nt36536.cpp (BackBoard already rotates)"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_nt36536_never_double_rotates_finger_touch",
+  "tablet_selfcheck.py::chunk:TOUCH_BB",
+]
+
+[[pitfalls]]
+id = 9
+workspace_ids = [9]
+severity = "P1"
+subsystem = "login_lock"
+summary = "autoLoginUserScreenLocked=1 traps boot behind LWDefaultScreenLockUI"
+enforcement = "script_and_live"
+guards = [
+  "tablet_selfcheck.py::chunk:LOCK",
+  "tablet_selfcheck.py::token:autoLoginUserScreenLocked",
+]
+
+[[pitfalls]]
+id = 10
+workspace_ids = [10]
+severity = "P2"
+subsystem = "gop_shot"
+summary = "GopShot.h must match elden 1904x3040 panel and fallback to GOP scanout"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_gop_shot_dimensions_match_elden_panel",
+]
+
+[[pitfalls]]
+id = 11
+workspace_ids = [11]
+severity = "P1"
+subsystem = "policy_wake"
+summary = "Policy.h must check Screen::off wake before !in.sleepOn and cancel in-flight sleep transitions"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_policy_sleep_transition_guard",
+  "test_verify_release.py::test_policy_screen_off_wakes_with_sleep_disabled",
+]
+
+[[pitfalls]]
+id = 12
+workspace_ids = [12]
+severity = "P1"
+subsystem = "boot_args"
+summary = "Boot-args > 896 B split into ADT /chosen/erhai-boot-args must be merged by gate"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_adt_split_boot_args_merging",
+]
+
+[[pitfalls]]
+id = 13
+workspace_ids = [13]
+severity = "P0"
+subsystem = "thermal"
+summary = "8.8-inch elden must lower ErhaiThermalBoard.h passive limits from 118C to 85C"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_thermal_board_source",
+  "test_verify_release.py::test_thermal_guard_blocks_erhai_118c_and_accepts_elden_85c",
+  "tablet_selfcheck.py::chunk:THERM",
+]
+
+[[pitfalls]]
+id = 14
+workspace_ids = [14]
+severity = "P0"
+subsystem = "display_alloc"
+summary = "NativeGopDisplay::composeBand() must do zero per-frame IOMalloc (194KB/24KB/12KB)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_compose_band_zero_alloc",
+  "verify_release.py::check_compose_band_strict_zero_alloc",
+  "test_verify_release.py::test_compose_band_zero_alloc_guard_blocks_per_frame_194kb_iomalloc",
+  "test_verify_release.py::test_strict_compose_band_zero_alloc_catches_scratch_and_overlay_iomalloc",
+]
+
+[[pitfalls]]
+id = 15
+workspace_ids = [15]
+severity = "P0"
+subsystem = "landscape_osk"
+summary = "native-gop-display-rotate=90 and erhai-touch-fixed-rotate=90 must stay paired; VirtualKbdHid provides zero-TCC OSK"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_virtual_kbd_hid_patch",
+  "test_verify_release.py::test_blocks_unpaired_native_display_or_touch_fixed_rotate",
+  "test_verify_release.py::test_blocks_unsupported_rotate_boot_arg_values",
+  "test_verify_release.py::test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch",
+  "tablet_selfcheck.py::chunk:VKBD",
+]
+
+[[pitfalls]]
+id = 16
+workspace_ids = [16]
+severity = "P2"
+subsystem = "assistive_prefs"
+summary = "Assistive Control domain uses capital K (virtualKeyboard) and writes back on SIGTERM"
+enforcement = "operational_manual"
+guards = []
+
+[[pitfalls]]
+id = 17
+workspace_ids = [17]
+severity = "P1"
+subsystem = "backlight"
+summary = "AW99706 requires writable whitelist, awake floor clamp code=35, and single clear-on-read re-read"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_aw99706_patch",
+  "verify_release.py::check_aw99706_apply_clear_on_read",
+  "test_verify_release.py::test_aw99706_backlight_guard_enforces_whitelist_clamp_and_inspect",
+  "test_verify_release.py::test_aw99706_apply_clear_on_read_enforces_reread_and_persistent_fault_abort",
+  "tablet_selfcheck.py::chunk:BL",
+]
+
+[[pitfalls]]
+id = 18
+workspace_ids = [18]
+severity = "P0"
+subsystem = "bluetooth"
+summary = "WCN7861 Brahma v2 needs live capturePeri=true IBS acks and >=2B replies for all 6 _BCM_ByteStreamEventParser VSCs"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_bt_vsc_and_ibs_patch",
+  "test_verify_release.py::test_bt_vsc_and_ibs_guard_enforces_all_6_vscs_and_capture_peri",
+  "tablet_selfcheck.py::chunk:BT",
+]
+
+[[pitfalls]]
+id = 19
+workspace_ids = [19]
+severity = "P1"
+subsystem = "powerkey_sleep"
+summary = "Apple Silicon display sleep requires userland pmset displaysleepnow via elden_powerkey_sleep.c"
+enforcement = "script_and_live"
+guards = [
+  "scripts/elden_powerkey_sleep.c::token:displaysleepnow",
+  "verify_release.py::check_policy_sleep_transition_guard",
+]
+
+[[pitfalls]]
+id = 20
+workspace_ids = [20, 21]
+severity = "P1"
+subsystem = "tooling_serial"
+summary = "Incremental driver compile flags must match drivers.py; DBG3 chunks must stay < 220 chars"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_selfcheck_dbg3_chunks_stay_under_serial_buffer_limit",
+]
+
+[[pitfalls]]
+id = 21
+workspace_ids = [22]
+severity = "P0"
+subsystem = "wifi_dp"
+summary = "WCN7861 paged link-descriptor cookies (>= 0x400) must decode via decodeLinkCookie() to prevent +64MiB OOB panic"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_wifi_link_cookie_patch",
+  "test_verify_release.py::test_wifi_link_cookie_guard_blocks_raw_cookie_pointer_math",
+  "tablet_selfcheck.py::chunk:RESET",
+]
+
+[[pitfalls]]
+id = 22
+workspace_ids = [23]
+severity = "P0"
+subsystem = "video_dpu"
+summary = "video_driver() must honor ERHAI_BOARD with Lenovo vpu35 pin; isolate single hardware subsystem per flash"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_sm8750_video_firmware_load_without_lenovo_vpu35_pin",
+  "tablet_selfcheck.py::chunk:VPU",
+]
+
+[[pitfalls]]
+id = 23
+workspace_ids = [24]
+severity = "P1"
+subsystem = "display_touch_perf"
+summary = "Skip steady-state WC fScanout readback + copy=2 (84 FPS) and guard ErhaiTouch reloadOnWake (1ms wake)"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_batch3a_and_3b_patch_invariants_present",
+]
+
+[[pitfalls]]
+id = 24
+workspace_ids = [25]
+severity = "P0"
+subsystem = "usb_host_power"
+summary = "Dual-port UCSI DrainOther + WLS 0x34 RX whitelist + kStepRepeater guard + ELDEN_POWER_READONLY"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_wls_rx_whitelist_patch",
+  "test_verify_release.py::test_batch3a_and_3b_patch_invariants_present",
+  "test_verify_release.py::test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch",
+  "test_verify_release.py::test_blocks_dpu_flip_combined_with_rotate90_and_wcd9390_port_events",
+  "tablet_selfcheck.py::chunk:BATT",
+]
+
+[[pitfalls]]
+id = 25
+workspace_ids = [26, 27]
+severity = "P0"
+subsystem = "boot_speed_hygiene"
+summary = "Default quiet graphics boot (no -v, 22.3x faster with iSCPreboot), pure-text patch, and docs-as-code parity"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_quiet_graphics_boot_args_pass_gate_and_pack_script_defaults_quiet",
+  "test_verify_release.py::test_patch_contains_no_binary_diff_placeholders",
+  "test_verify_release.py::test_docs_and_pitfall_registry_gate_passes",
+  "tablet_selfcheck.py::chunk:ISC",
+  "tablet_selfcheck.py::chunk:SIP",
+]
+
+[[pitfalls]]
+id = 26
+workspace_ids = [28]
+severity = "P0"
+subsystem = "s2idle_sleep"
+summary = "s2idle state>=3 (CXSD/DDR collapse) and gpu-suspend-rails=0 require verified Sm8750Dpu C-PHY cold depth=3 restore (otherwise use state=2 + rails=0x140 + wake=0x1)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel",
+]
+
+[[pitfalls]]
+id = 27
+workspace_ids = [29]
+severity = "P0"
+subsystem = "dpu_cold_touch_wake"
+summary = "Portrait DPU board-header must size slot_bytes before widening max_render_w, DpuCold panelOn keeps bounded retries, and ErhaiTouch must auto-reload FW on kIOMessageSystemHasPoweredOn when sm8750-dpu-cold>=1"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dpu_cold_path_and_touch_cold_wake_reload_invariants",
+]
+
+[[pitfalls]]
+id = 28
+workspace_ids = [30]
+severity = "P1"
+subsystem = "sensors_rotate"
+summary = "sensors_driver() must honor ERHAI_BOARD, SensorsLoad.c must accept Lenovo /vendor/etc/sensors/config/json.lst, and macOS native 0-deg landscape needs mount_matrix [[0,-1,0],[1,0,0],[0,0,-1]]"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_sensors_elden_json_lst_and_landscape_mount_matrix_invariants",
+]
+
+[[pitfalls]]
+id = 29
+workspace_ids = [31]
+severity = "P1"
+subsystem = "adaptive_refresh_audio"
+summary = "Sm8750Dpu live refresh switches must update NativeGopDisplay fRefreshHz & reset VblankPeriodTracker; sticky /Users/Shared config must avoid root-owned atomic rename; zero-audio NSBeep triggers screen flash"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_adaptive_refresh_vsync_sync_and_shared_config_invariants",
+]
+
+[[pitfalls]]
+id = 30
+workspace_ids = [32]
+severity = "P0"
+subsystem = "elden_localization_safety"
+summary = "Honor ERHAI_BOARD=elden across desktop.py (16:10 HiDPI + drop erhai-osk/camera-extension), drivers.py (dual USB-C thermistors 0x747/0x147), rotate.py, and power/compile.py (ELDEN_POWER_READONLY=1); remove unadapted Sm8750Camera/Torch"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_batch5g_elden_localization_and_power_readonly_invariants",
+]
+
+[[pitfalls]]
+id = 31
+workspace_ids = [33]
+severity = "P0"
+subsystem = "audio_aw88461"
+summary = "Dual AW88461 speaker bring-up must compile Aw88461.o only (never OnePlus Aw88261.o whose GPIO 72/73 I2C collides with elden LCD bias VSP/VSN), route Secondary MI2S SD1 (0x0700100A / 0x08001019), pin Lenovo aw882xx_acf.bin (9f2a14b4), and clamp hardware attenuation >= 107"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_aw88461_audio_patch",
+  "test_verify_release.py::test_aw88461_audio_binary_safety_gates",
+  "tablet_selfcheck.py::chunk:AUDIO",
+]
+
+[[pitfalls]]
+id = 32
+workspace_ids = [34]
+severity = "P1"
+subsystem = "powerkey_lock_sleep"
+summary = "macOS 27.3 ARM loginwindow always broadcasts com.apple.screenIsLocked ~6.15 s into display-sleep even with screenLock off, and SCDynamicStoreCopyConsoleUser flips before FUSServer sessionWentOffConsole; defer power-key kIOPMSleepNow via Sm8750Policy watchdog until EldenStatus sessionDidResignActiveNotification (OFFCONSOLE), ignore mid-sleep screenIsLocked, never let screenIsUnlocked clear pendingLockAfterSleep, and initialize havePowerSeq=true on attach"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_powerkey_prelock_defer_and_offconsole_invariants",
+]
+
+[[pitfalls]]
+id = 33
+workspace_ids = [35]
+severity = "P0"
+subsystem = "camera_wl2868c_gc08a8"
+summary = "TB322FC cameras use WL2868C @0x2f on shared i2c10 (under ErhaiBacklight hwLock, ChipID=0x82, front GC08A8 LDO7/2/3, CCI1 GPIO 117/118, MCLK4 GPIO 93 19.2 MHz, Reset GPIO 7, csiphy4) — NEVER link unadapted OnePlus SmartSens SC820CS/SC1300CS (collides with AW88461 GPIO 4/5) or PMIC sensor LDOs (ldob4/ldoi1/ldob11/ldob16), and enforce WL2868C LDO_ENABLE & 0x7f == 0 zero-leak on close/sleep"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_elden_camera_c0_wl2868c_gate",
+  "test_verify_release.py::test_elden_camera_gc08a8_board_contract_and_pin_isolation",
+  "test_verify_release.py::test_elden_camera_gc08a8_binary_gates_and_counterexamples",
+]
+
+[[pitfalls]]
+id = 34
+workspace_ids = [36]
+severity = "P0"
+subsystem = "dpu_2lm_cursor_and_portrait_axes"
+summary = "TB322FC 2-LM display (LM0 + LM1 with LM1.OP_MODE bit 31 = 0x80000000) is a SINGLE hardware source-split pair; DpuCursor must detect singlePair=true and stage single DMA4 on BOTH LM0 and LM1 with pair-global outX in [0,1904) (never DMA5 with LM1-local x-952, which causes massive sm8750-dpu-underruns & post-rotation flicker when cursor enters right half dst_x>=952). Portrait rotate=0 profile must pass ELDEN_HIDPI_PORTRAIT=1 when rebuilding project.img and use right-handed sm8750-sensors-axes=a-x+y-z (never a+x-y-z which inverts 180 deg)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_elden_ota.py::test_dpu_2lm_singlepair_cursor_and_portrait_axes_invariants",
+  "test_verify_release.py::test_dpu_portrait_hidpi_pack_and_axes_redline",
+  "tablet_selfcheck.py::chunk:DPU_FLIP",
+]
+
+[[pitfalls]]
+id = 35
+workspace_ids = [37]
+severity = "P0"
+subsystem = "ota_atomic_uefi_rollback"
+summary = "On-device elden-ota must use atomic POSIX rename(2) (never removeItem+moveItem), O_RDWR F_FULLFSYNC + F_NOCACHE readback verification, UEFI DarwinLoader-native backup name EFI/DARWIN/BOOT.PREV.BIN paired with org.elden.boot-healthy.plist (clears ErhaiBootMailbox attempts so 2 normal boots never auto-rollback), and MH_FILESET kernelcollection slicing (ignoring appended project.img NOTICE.md prose during SmartSens marker scans)"
+enforcement = "automated_guard"
+guards = [
+  "test_elden_ota.py::test_atomic_rename_and_zero_delete_before_move",
+  "test_elden_ota.py::test_full_fsync_and_nocache_readback_invariants",
+  "test_elden_ota.py::test_mh_fileset_slicing_ignores_project_img_notice_and_blocks_kc_smartsens",
+  "tablet_selfcheck.py::chunk:OTA_GUARD",
+]
+
+[[pitfalls]]
+id = 36
+workspace_ids = [38]
+severity = "P0"
+subsystem = "charge_limit_parse_and_thermal"
+summary = "EldenChargeLimit must restrict writes to standard BATTMGR 0x31 prop=10 ({0, 13000000} uA), enforce 45C/42C host thermal hold hysteresis and 13 A forced restore on stop/poweroff/restart/GLINK reset, and verify an active PE_parse_boot_argn(\"elden-charge-ctrl\", ...) call with C/C++ comments stripped (preventing comment-only mentions from silently skipping boot-arg parsing)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_elden_charge_limit_patch",
+  "test_verify_release.py::test_elden_charge_limit_gate",
+  "test_verify_release.py::test_charge_limit_comment_only_boot_arg_is_blocked",
+  "tablet_selfcheck.py::chunk:CHG_CTRL",
+]
+
+[[pitfalls]]
+id = 37
+workspace_ids = [39]
+severity = "P0"
+subsystem = "wcd9395_mic_and_tcc"
+summary = "TB322FC has no VA-DMIC; built-in dual mics use WCD9395 AMIC1+AMIC4 over SoundWire swr2/swr1 (BOB1+L15B only, never OnePlus ldoi2) with GPIO-101 reset retry on enumeration latch and elden-audio-mic=1 gate; unentitled macOS SSH CLI probes receive TCC-zeroed buffers, so verify real PCM via kernel CaptureRawPeakCh0/Ch1 telemetry"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_elden_wcd939x_mic_board_contract",
+  "test_verify_release.py::test_elden_wcd9395_mic_binary_gate_and_patch_invariants",
+]
+
+[[pitfalls]]
+id = 38
+workspace_ids = [40]
+severity = "P1"
+subsystem = "camera_c1_mclk4_and_egpio"
+summary = "SM8750 front GC08A8 C1 bring-up requires four hardware contracts in EldenCamera.cpp: assert EGPIO_ENABLE (bit 12) when EGPIO_PRESENT (bit 11) is set on camera GPIOs and restore on release, vote MXC+MMCX via sm8750_mm_votes_update() before touching cambistmclkcc@1760000, clear CFG_HW_CLK_CTRL_MASK (bit 20) in MCLK4 CFG_RCGR with hid=1, and enable CAM_BIST_MCLK_CC_SLEEP_CLK (0x40f8)"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_elden_camera_c1_mclk4_and_egpio_invariants",
+  "tablet_selfcheck.py::chunk:CAM_C1",
+]
+
+[[pitfalls]]
+id = 39
+workspace_ids = [41]
+severity = "P1"
+subsystem = "v0141_opd2415_and_profile_closure"
+summary = "Upstream v0.14.1 boards/erhai/board.toml adds OnePlus Pad 3 (opd2415) bdwlan.elf (125,264 B) which conflicts with Lenovo TB322FC bdwlan.elf (125,420 B) and must stay removed in the elden patch; every Wi-Fi profile in elden_config.toml must retain Sm8750WifiEthernet + SoftwareAES dependency closure"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_v0141_opd2415_variant_removed_and_profile_module_closure",
+]
+
+[[pitfalls]]
+id = 40
+workspace_ids = [42]
+severity = "P1"
+subsystem = "touch_fasttx_pen_and_haptics"
+summary = "ErhaiTouch 6x cold-wake BulkTxSpiOps fast TX must auto-fallback to safe TX if NT36536 dual-partition hardware CRC-32 fails; EldenPen.h (AP501U 80B SPI HID) must use range validation without ColorOS 0x7f writes; EldenHaptics.h (dual AW86937 @0x5A/@0x5B, ID 0x9370) must hard-cap boost at 7.0V (0x09) and gain at 0x60 with single-shot SRAM standby"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_touch_fasttx_crc_fallback_and_pen_haptics_invariants",
+  "tablet_selfcheck.py::chunk:HAPTICS",
+  "tablet_selfcheck.py::chunk:PEN",
+]
+
+[[pitfalls]]
+id = 41
+workspace_ids = [43]
+severity = "P1"
+subsystem = "sip_asmb_csrutil_parity"
+summary = "On Apple Silicon macOS, userland /usr/bin/csrutil computes firmwareSecurityLevel from IODeviceTree:/chosen/asmb (lp-smb1=Permissive, lp-smb0=Reduced, missing=Full) and short-circuits to 'enabled.' if firmwareSecurityLevel != 0 even when kernel csr_get_active_config() is 0x86f; boards/elden/board.toml must set lp-sip1=1, lp-sip2=1, lp-sip3=1, and lp-smb1=1 alongside lp-sip0=0x6f so csrutil status truthfully reports disabled."
+enforcement = "automated_guard"
+guards = [
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_board_asmb_sip_parity_with_csrutil_disabled",
+  "tablet_selfcheck.py::chunk:SIP",
+]
+
+[[pitfalls]]
+id = 42
+workspace_ids = [44]
+severity = "P1"
+subsystem = "lockscreen_display_sync"
+summary = "WindowServer persists user resolution/scale/rotation changes into DisplayAnyUserSets but leaves global DisplaySets and root ByHost DisplaySets stale (e.g. legacy 120 Hz or 1x 1904x3040), causing loginwindow validation failure, 1x tiny lockscreen fallback (Mode 7), and full Mode 2<->7 reconfig churn across FUS unlock (risking WindowServer compositor wedge after s2idle); elden-refreshd must dynamically mirror DisplayAnyUserSets via CFPreferences XPC using live IOMFBUUID with periodic cfprefsd convergence checks and zero hardcoded resolution/rotation values."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_refreshd_dynamic_lockscreen_display_config_sync_invariants",
+  "tablet_selfcheck.py::chunk:REFRESHD",
+]
+
+[[pitfalls]]
+id = 43
+workspace_ids = [45]
+severity = "P0"
+subsystem = "gpu_llcc_ordering"
+summary = "Enabling 6 MiB Adreno 830 GPU LLCC (sm8750-gpu-llcc=1, SCID 9/11) must preserve sm8750-llcc-island-live=1 (SCID 12 s2idle protection, P-NEG-1), sm8750-gpu-cohtest=1 (proves SMMU IO coherence), and sm8750-power-delay>=20 when sm8750-power is active so GPU LLCC setup completes before ADSP auth_and_reset."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_gpu_llcc_without_island_cohtest_or_power_delay",
+  "tablet_selfcheck.py::chunk:GPU_PERF",
+]
+
+[[pitfalls]]
+id = 44
+workspace_ids = [46]
+severity = "P1"
+subsystem = "touch_geni_se4_spi"
+summary = "SM8750 QUPv3_1 SE4 (0x00a90000) has TZ-enforced GENI_IF_DISABLE_RO=1 (ifdis=1), causing CPU FIFO SPI commands to time out at 25 ms each (4.7 s touch hang); Nt36536.cpp::geniInit() must 0 ms fast-skip on (ifDis & kFifoIfDisable), and FastSpiOps MMIO-overlapped bit-bang pacing must preserve dsb nshst and badChecksums == 0 automatic fallback."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_touch_geni_se4_ifdis_fastskip_and_fast_spi_fallback_invariants",
+]
+
+[[pitfalls]]
+id = 45
+workspace_ids = [47]
+severity = "P1"
+subsystem = "perf_wifi_isp_sdhc"
+summary = "Sm8750Wifi adaptive WBM/RX polling (WifiPollAdapt.h) must retain 250..6000 us bounds and runtime machdep.sm8750_wifi_poll_adapt toggle; ErhaiCameraIsp.h ARM NEON SIMD must retain erhaiIspShadePixelCcmFull highlight-clip recovery (P-NEG-6); EldenSdhc must remain 3.3V-only without 1.8V UHS-I switching (no-1-8-v TB322FC write-corruption hardware constraint)."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_perf_wifi_adapt_isp_neon_and_sdhc_no_1v8_invariants",
+]
+
+[[pitfalls]]
+id = 46
+workspace_ids = [48]
+severity = "P0"
+subsystem = "v0150_prebuilt_userland_board_mismatch"
+summary = "Upstream v0.15.0 erhai-prebuilt-userland.tar.zst embeds OnePlus-compiled wcn7860-firmware (ERHAI_WIFI_AMSS_SIZE=6,840,384 B vs Lenovo 6,959,168 B, causing RC=1 loop and inactive en0) and OnePlus sm8750-rotated (ErhaiSensorsBoard.h); board-dependent userland tools must be recompiled with ERHAI_BOARD=elden (copying rotate/sm8750-rotated into rotate/install/usr/local/libexec/), enforced before packing by elden-pack-boot.sh."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-pack-boot.sh::token:oplus_amss_bytes_banned",
+  "scripts/builder/elden-pack-boot.sh::token:ErhaiSensorsBoard.h",
+  "test_verify_release.py::test_v0150_prebuilt_userland_board_guards_and_gop_toml",
+]
+
+[[pitfalls]]
+id = 47
+workspace_ids = [49]
+severity = "P0"
+subsystem = "v0150_gop_toml_ubwc_wifi_irq_and_ufs_rebuild"
+summary = "Upstream v0.15.0 requires boards/elden/gop.toml (1904x3040, stride 7616, 118x189 mm, 0xfc800000, 0x2b00000) for DPU/ADT; hydrating from erhai-prebuilt-kernel.tar.zst must recompile NativeUfs (persistent=False/True) to export _native_ufs_esp_rw_active for NativeRamBlock; WifiDp.h must retain Lenovo kDpBlockIdle-before-kDpBlockTcl order with WifiIrq PCIe0 MSI (irq_lost=0) alongside DpuUbwc compressed scanout + 2-LM singlePair cursor."
+enforcement = "automated_guard"
+guards = [
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_v0150_prebuilt_userland_board_guards_and_gop_toml",
+  "tablet_selfcheck.py::chunk:WIFI_MSI",
+  "tablet_selfcheck.py::chunk:DPU_FLIP",
+]
+
+[[pitfalls]]
+id = 48
+workspace_ids = [50]
+severity = "P2"
+subsystem = "ota_dbg3_reboot_enxio_handling"
+summary = "Running ota_push.sh --dbg3 --reboot drops the USB CDC-ACM device immediately when elden-ota triggers reboot, raising OSError ENXIO; ota_push.sh must catch OSError cleanly only when --reboot is set and exit 0 while still failing on non-reboot errors."
+enforcement = "automated_guard"
+guards = [
+  "scripts/ota_push.sh::token:except OSError",
+  "test_elden_ota.py::test_ota_push_dbg3_reboot_handles_enxio_cleanly",
+]
+
+[[pitfalls]]
+id = 49
+workspace_ids = [51]
+severity = "P0"
+subsystem = "dp_alt_mode_dual_display_ubwc_tmds"
+summary = "macOS 27.3 IOMobileFramebuffer requires the external NativeGopDisplay (elden-dpout=1) to attach directly under AppleParavirtGPU (an intermediate nub stalls WindowServer), requires FrameTrace.h erhaiTraceOn() null-safety and non-null fTrace, requires hardware UBWC 5.0 ('&BGA') DMA0 zero-copy flip on dedicated gDpLock (WindowServer submits compressed surfaces when flip-lossless=1), and requires filtering pixel clocks >297 MHz on TMDS HDMI 1.4 bridges (downstream==3) plus post-plug mode-switch debounce to prevent 75 Hz blackout thrash loops."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants",
+]
+
+[[pitfalls]]
+id = 50
+workspace_ids = [52]
+severity = "P0"
+subsystem = "dp_hotplug_and_docked_xhci_s2idle_guard"
+summary = "Sm8750Dp hot-unplug/replug must dispatch for all streaming modes (mode >= 4, not mode == 4 only) and track panel sleep via Sm8750DisplayFollow; because AppleUSBXHCI (Sm8750XhciHost) lacks SM8750 DWC3 s2idle suspend/resume, sending kIOPMSleepNow while a USB host or DP dock is attached hangs setPowerState(0) until the 32 s watchdog resets, so Sm8750Policy must downgrade kIOPMSleepNow to display-only sleep while usbHostOrDpDockActive() is true while preserving full s2idle state=3 when undocked."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants",
+]

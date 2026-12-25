@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include "DpuSurvey.h"
 #include "DpuPanel.h"
+#include "DpuColdLink.h"
 
 namespace sm8750dpu {
 namespace cold {
@@ -546,26 +547,42 @@ struct Run {
     ms(kPanelOnMs[1]);
     pin(kPanelVsnGpio, true);
     ms(kPanelOnMs[2]);
-    pin(kPanelResetGpio, true);
-    ms(kPanelResetMs[0]);
-    pin(kPanelResetGpio, false);
-    ms(kPanelResetMs[1]);
-    pin(kPanelResetGpio, true);
-    ms(kPanelResetMs[2]);
-    if (!r.ok) return false;
-    commandMode();
-    at("on-commands");
-    const uint8_t *b = kPanelOn;
-    for (unsigned c = 0; c < kPanelOnCount; ++c, b += 1 + b[0])
-      if (!dcs(b + 1, b[0])) return fail("an on-command was not sent");
-    at("sleep-out");
-    if (!dcs1(panel::kDcsSleepOut)) return fail("sleep-out was not sent");
-    ms(kPanelSleepOutMs);
-    at("display-on");
-    if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on was not sent");
-    ms(kPanelDisplayOnMs);
-    videoMode();
-    return r.ok;
+    // Bonded-DSI NT36536 (elden Q28) intermittently times out on the first DCS write after reset;
+    // retry reset + host reset + on-commands up to 3 attempts before failing.
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      pin(kPanelResetGpio, true);
+      ms(kPanelResetMs[0]);
+      pin(kPanelResetGpio, false);
+      ms(kPanelResetMs[1]);
+      pin(kPanelResetGpio, true);
+      ms(kPanelResetMs[2]);
+      if (!r.ok) return false;
+      commandMode();
+      at("on-commands");
+      bool cmdsOk = true;
+      const uint8_t *b = kPanelOn;
+      for (unsigned c = 0; c < kPanelOnCount; ++c, b += 1 + b[0]) {
+        if (!dcs(b + 1, b[0])) {
+          cmdsOk = false;
+          break;
+        }
+      }
+      if (cmdsOk) {
+        at("sleep-out");
+        if (!dcs1(panel::kDcsSleepOut)) return fail("sleep-out was not sent");
+        ms(kPanelSleepOutMs);
+        at("display-on");
+        if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on was not sent");
+        ms(kPanelDisplayOnMs);
+        videoMode();
+        return r.ok;
+      }
+      if (attempt + 1 >= 3) return fail("an on-command was not sent");
+      resetHosts();
+      pin(kPanelResetGpio, false);
+      ms(kPanelOnMs[2]);
+    }
+    return false;
   }
 
   // The undo of a power-off that stopped before the panel lost power: whatever of display-off / sleep-in went out is taken back.
@@ -942,6 +959,140 @@ void interruptsOn(Io &io, const Snapshot &s)
   if (!s.valid || s.depth < kMdssDepth) return;
   io.wr(kMdp + kTopIntr2En, s.intr2En);
   io.wr(kMdp + kTopIntrEn, s.intrEn);
+}
+
+
+// Same-pixel-clock porch-only mode switch (e.g. elden CSOT PP8807HB1-1 120 <-> 165/144/90/60 Hz:
+// all modes share the exact 172.87 MHz compressed pclk / 758.65 MHz C-PHY PLL, differing only in
+// DSI/INTF porches and INTF_PROG_FETCH_START). Caller stops INTF1/2 timing engines before calling
+// and restarts them afterwards; ModeBackup enables instant rollback if engines fail to advance.
+inline bool samePixelClock(const Mode &a, const Mode &b)
+{
+  const LinkTiming ta = linkTiming(a), tb = linkTiming(b);
+  const uint64_t pa = uint64_t(ta.htotal) * ta.vtotal * a.hz;
+  const uint64_t pb = uint64_t(tb.htotal) * tb.vtotal * b.hz;
+  if (!pa || !pb) return false;
+  const uint64_t diff = pa > pb ? pa - pb : pb - pa;
+  return diff * 200 <= pa;   // <= 0.5%
+}
+
+struct ModeBackup {
+  bool valid = false;
+  uint32_t dsiCtrl[2] = {}, dsiTiming[2][5] = {};
+  uint32_t intfTiming[2][7] = {}, progFetch[2] = {}, intfCfg[2] = {};
+  uint32_t newProgFetch = 0;
+  uint32_t targetHz = 0;
+};
+
+template <class Io>
+bool applyModeTiming(Io &io, const Mode &target, ModeBackup *backup, const char **why)
+{
+  if (!samePixelClock(kModes[0], target)) {
+    if (why) *why = "target mode pixel clock differs from boot mode (>0.5%)";
+    return false;
+  }
+  Image im{};
+  if (!image(target, &im)) {
+    if (why) *why = "mode timing image calculation failed";
+    return false;
+  }
+  const uint32_t oldActiveH = io.rd(kDsi[0] + kDsiActiveH);
+  const uint32_t oldActive = ((oldActiveH >> 16) & 0xffffu) - (oldActiveH & 0xffffu);
+  if (oldActive != im.timing.active) {
+    if (why) *why = "live DSI active width does not match mode";
+    return false;
+  }
+  const uint32_t oldHsync = io.rd(slices::intfReg(1, kIntfHsyncCtl));
+  const uint32_t oldHtotal = (oldHsync >> 16) & 0xffffu;
+  const uint32_t oldPeriod = io.rd(slices::intfReg(1, kIntfVsyncPeriod));
+  if (!oldHtotal || !oldPeriod) {
+    if (why) *why = "live INTF1 timing unreadable";
+    return false;
+  }
+  constexpr uint32_t kDsiOffs[5] = {kDsiActiveH, kDsiActiveV, kDsiTotal, kDsiActiveHsync, kDsiVsyncVpos};
+  constexpr uint32_t kIntfOffs[7] = {kIntfHsyncCtl, kIntfVsyncPeriod, kIntfVsyncWidth, kIntfDispVStart,
+                                     kIntfDispVEnd, kIntfDispHctl, kIntfDataHctl};
+  const uint32_t dsiVals[5] = {im.dsi.activeH, im.dsi.activeV, im.dsi.total, im.dsi.activeHsync, im.dsi.vsyncVpos};
+  const uint32_t intfVals[7] = {im.intf.hsyncCtl, im.intf.vsyncPeriod, im.intf.vsyncWidth, im.intf.dispVStart,
+                                im.intf.dispVEnd, im.intf.dispHctl, im.intf.dataHctl};
+  ModeBackup b{};
+  b.valid = true;
+  b.targetHz = target.hz;
+  for (unsigned l = 0; l < 2; ++l) {
+    b.dsiCtrl[l] = io.rd(kDsi[l] + kDsiCtrl);
+    for (unsigned k = 0; k < 5; ++k) b.dsiTiming[l][k] = io.rd(kDsi[l] + kDsiOffs[k]);
+    b.intfCfg[l] = io.rd(slices::intfReg(l + 1, kIntfConfig));
+    b.progFetch[l] = io.rd(slices::intfReg(l + 1, kIntfProgFetch));
+    for (unsigned k = 0; k < 7; ++k) b.intfTiming[l][k] = io.rd(slices::intfReg(l + 1, kIntfOffs[k]));
+  }
+  uint32_t newFetch = b.progFetch[0];
+  if ((b.intfCfg[0] & panel::kIntfConfigProgFetch) && b.progFetch[0] > 0 && b.progFetch[0] < oldPeriod) {
+    uint32_t linesFromEnd = (oldPeriod - b.progFetch[0] + oldHtotal / 2u) / oldHtotal;
+    const uint32_t maxLines = im.timing.vfp > 1u ? im.timing.vfp - 1u : 1u;
+    if (linesFromEnd < 1u) linesFromEnd = 1u;
+    if (linesFromEnd > maxLines) linesFromEnd = maxLines;
+    newFetch = im.intf.vsyncPeriod - linesFromEnd * im.timing.htotal;
+    if (newFetch <= im.intf.dispVEnd || newFetch >= im.intf.vsyncPeriod) newFetch = im.intf.dispVEnd + 1u;
+  }
+  b.newProgFetch = newFetch;
+  if (backup) *backup = b;
+
+  bool ok = true;
+  auto wr = [&](uint64_t pa, uint32_t v) { if (!io.wr(pa, v)) ok = false; };
+  for (unsigned l = 0; l < 2; ++l) {
+    const uint64_t d = kDsi[l];
+    const uint32_t clk = io.rd(d + kDsiClkCtrl);
+    wr(d + kDsiCtrl, b.dsiCtrl[l] & ~panel::kCtrlRun);
+    for (unsigned k = 0; k < 5; ++k) wr(d + kDsiOffs[k], dsiVals[k]);
+    wr(kDsiPhy[l] + kPhyRbuf, 0);
+    wr(kDsiPhy[l] + kPhyRbuf, 1);
+    wr(d + kDsiClkCtrl, clk | slices::kDsiResetClocks);
+    wr(d + slices::kDsiSwReset, 1);
+    io.delayUs(1);
+    wr(d + slices::kDsiSwReset, 0);
+    wr(d + kDsiClkCtrl, clk);
+    wr(d + kDsiCtrl, b.dsiCtrl[l]);
+  }
+  for (unsigned l = 0; l < 2; ++l) {
+    for (unsigned k = 0; k < 7; ++k) wr(slices::intfReg(l + 1, kIntfOffs[k]), intfVals[k]);
+    if (b.intfCfg[l] & panel::kIntfConfigProgFetch) wr(slices::intfReg(l + 1, kIntfProgFetch), newFetch);
+  }
+  wr(slices::ctlReg(0, kCtlIntfFlush), slices::kIntfFlushDsi);
+  wr(slices::ctlReg(0, kCtlFlush), slices::kFlushIntf);
+  if (!ok && why) *why = "store refused during mode timing switch";
+  return ok;
+}
+
+template <class Io>
+bool restoreModeTiming(Io &io, const ModeBackup &b)
+{
+  if (!b.valid) return false;
+  constexpr uint32_t kDsiOffs[5] = {kDsiActiveH, kDsiActiveV, kDsiTotal, kDsiActiveHsync, kDsiVsyncVpos};
+  constexpr uint32_t kIntfOffs[7] = {kIntfHsyncCtl, kIntfVsyncPeriod, kIntfVsyncWidth, kIntfDispVStart,
+                                     kIntfDispVEnd, kIntfDispHctl, kIntfDataHctl};
+  bool ok = true;
+  auto wr = [&](uint64_t pa, uint32_t v) { if (!io.wr(pa, v)) ok = false; };
+  for (unsigned l = 0; l < 2; ++l) {
+    const uint64_t d = kDsi[l];
+    const uint32_t clk = io.rd(d + kDsiClkCtrl);
+    wr(d + kDsiCtrl, b.dsiCtrl[l] & ~panel::kCtrlRun);
+    for (unsigned k = 0; k < 5; ++k) wr(d + kDsiOffs[k], b.dsiTiming[l][k]);
+    wr(kDsiPhy[l] + kPhyRbuf, 0);
+    wr(kDsiPhy[l] + kPhyRbuf, 1);
+    wr(d + kDsiClkCtrl, clk | slices::kDsiResetClocks);
+    wr(d + slices::kDsiSwReset, 1);
+    io.delayUs(1);
+    wr(d + slices::kDsiSwReset, 0);
+    wr(d + kDsiClkCtrl, clk);
+    wr(d + kDsiCtrl, b.dsiCtrl[l]);
+  }
+  for (unsigned l = 0; l < 2; ++l) {
+    for (unsigned k = 0; k < 7; ++k) wr(slices::intfReg(l + 1, kIntfOffs[k]), b.intfTiming[l][k]);
+    if (b.intfCfg[l] & panel::kIntfConfigProgFetch) wr(slices::intfReg(l + 1, kIntfProgFetch), b.progFetch[l]);
+  }
+  wr(slices::ctlReg(0, kCtlIntfFlush), slices::kIntfFlushDsi);
+  wr(slices::ctlReg(0, kCtlFlush), slices::kFlushIntf);
+  return ok;
 }
 
 }  // namespace cold

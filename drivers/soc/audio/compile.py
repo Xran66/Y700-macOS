@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile the remote processor service and its audio client against this kernel."""
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -13,9 +14,11 @@ local = repo / 'drivers/soc'
 audio = local / 'audio/Sm8750Audio'
 power = local / 'power'
 adsp = power / 'Sm8750Power'
+board = os.environ.get('ERHAI_BOARD', 'erhai')
+board_toml = repo / ('boards/elden/board.toml' if board == 'elden' else 'boards/erhai/board.toml')
 drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
-subprocess.run([sys.executable, local/'audio/board-header.py', repo/'boards/erhai/board.toml', work/'ErhaiAudioBoard.h'], check=True)
-subprocess.run([sys.executable, local/'audio-input/board-header.py', repo/'boards/erhai/board.toml', work/'ErhaiMicBoard.h'], check=True)
+subprocess.run([sys.executable, local/'audio/board-header.py', board_toml, work/'ErhaiAudioBoard.h'], check=True)
+subprocess.run([sys.executable, local/'audio-input/board-header.py', board_toml, work/'ErhaiMicBoard.h'], check=True)
 deps = [work, drivers['INCLUDE']]
 targets = sys.argv[1:] or ['ErhaiAdsp', 'ErhaiAudio']
 if 'ErhaiAdsp' in targets:
@@ -26,7 +29,19 @@ if 'ErhaiAdsp' in targets:
                               common/'fat/FatVolume.c', common/'mdt/QcomMdt.c', common/'scm/Sm8750Scm.c'],
                               [adsp, *deps], descriptor=local/'adsp/ErhaiAdsp.json')
 if 'ErhaiAudio' in targets:
-    subprocess.run([sys.executable, local/'audio/aw-profile.py', work/'AwProfile.h'], check=True)
-    drivers['compile_driver']('ErhaiAudio', [*sorted((local/'audio').glob('*.cpp')), *sorted((local/'audio-input').glob('*.cpp')),
+    subprocess.run([sys.executable, local/'audio/aw-profile.py', '--board', board, work/'AwProfile.h'], check=True)
+    if board == 'elden':
+        audio_cpps = [local/'audio/ErhaiAudio.cpp', local/'audio/Aw88461.cpp',
+                      local/'audio/CapturePipeline.cpp', local/'audio/PcmDma.cpp',
+                      local/'audio/HardwareJobs.cpp']
+        audio_cpps += sorted((local/'audio-input').glob('*.cpp'))
+        defines = []
+        includes = [local/'audio', local/'audio-input', audio, *deps, adsp]
+    else:
+        audio_cpps = [p for p in sorted((local/'audio').glob('*.cpp')) if p.name != 'Aw88461.cpp']
+        audio_cpps += sorted((local/'audio-input').glob('*.cpp'))
+        defines = []
+        includes = [local/'audio', local/'audio-input', audio, *deps, adsp]
+    drivers['compile_driver']('ErhaiAudio', [*audio_cpps,
                               *(audio/n for n in ('Sm8750Gpr.c','Sm8750AudioReach.c','AudioSequence.c'))],
-                              [local/'audio', local/'audio-input', audio, *deps, adsp], descriptor=local/'audio/ErhaiAudio.json')
+                              includes, defines, descriptor=local/'audio/ErhaiAudio.json')

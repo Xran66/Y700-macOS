@@ -20,6 +20,10 @@
 #include <dispatch/dispatch.h>
 #endif
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 typedef struct {
   float gainR;
   float gainB;
@@ -176,7 +180,11 @@ static inline const ErhaiIspSensorParams *erhaiIspSensorParams(uint32_t sensor)
 {
   static const ErhaiIspSensorParams kParams[3] = {
       {0, {0, 0, 0, 0, 0, 0, 0, 0, 0}},
+#ifdef ERHAI_BOARD_ELDEN
+      {0, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraRear (1): TB322FC S5KJNS native 0-deg */
+#else
       {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraRear (1) */
+#endif
       {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraFront (2) */
   };
   if (sensor != kSm8750CameraRear && sensor != kSm8750CameraFront) return NULL;
@@ -295,12 +303,36 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
   const uint32_t h = job->srcH;
   const uint32_t groups = w >> 2;
   const uint32_t blk = job->black;
+#if defined(__aarch64__)
+  const uint16x8_t vBlk = vdupq_n_u16((uint16_t)blk);
+  static const uint8_t kHiIdx[16] = {0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 28, 29, 30};
+  static const uint8_t kLoIdx[16] = {4, 4, 4, 4, 9, 9, 9, 9, 14, 14, 14, 14, 31, 31, 31, 31};
+  static const int8_t kLoShift[16] = {0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6};
+  const uint8x16_t vHiIdx = vld1q_u8(kHiIdx);
+  const uint8x16_t vLoIdx = vld1q_u8(kLoIdx);
+  const int8x16_t vLoShift = vld1q_s8(kLoShift);
+  const uint8x16_t vMask3 = vdupq_n_u8(3u);
+#endif
   for (uint32_t dy = y0; dy < y1; ++dy) {
     const uint32_t sy = job->rotate180 ? (h - 1u - dy) : dy;
     const uint8_t *line = job->raw + (size_t)sy * job->stride;
     uint16_t *dst = job->lin + (size_t)dy * w;
     if (!job->rotate180) {
-      for (uint32_t g = 0; g < groups; ++g) {
+      uint32_t g = 0;
+#if defined(__aarch64__)
+      // Process 4 RAW10 groups = 20 bytes -> 16 uint16 pixels per iteration using overlapped 16B loads p[0..15] & p[4..19].
+      for (; g + 4u <= groups; g += 4u) {
+        const uint8_t *p = line + (size_t)g * 5u;
+        const uint8x16x2_t tbl = {{vld1q_u8(p), vld1q_u8(p + 4)}};
+        const uint8x16_t hiBytes = vqtbl2q_u8(tbl, vHiIdx);
+        const uint8x16_t loBytes = vandq_u8(vshlq_u8(vqtbl2q_u8(tbl, vLoIdx), vLoShift), vMask3);
+        const uint16x8_t px0 = vqsubq_u16(vorrq_u16(vshll_n_u8(vget_low_u8(hiBytes), 2), vmovl_u8(vget_low_u8(loBytes))), vBlk);
+        const uint16x8_t px1 = vqsubq_u16(vorrq_u16(vshll_n_u8(vget_high_u8(hiBytes), 2), vmovl_u8(vget_high_u8(loBytes))), vBlk);
+        vst1q_u16(dst + (size_t)g * 4u, px0);
+        vst1q_u16(dst + (size_t)g * 4u + 8u, px1);
+      }
+#endif
+      for (; g < groups; ++g) {
         uint32_t v[4];
         sm8750Raw10Group(line + (size_t)g * 5u, v);
         dst[g * 4u + 0u] = (uint16_t)(v[0] > blk ? v[0] - blk : 0u);
@@ -309,7 +341,23 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
         dst[g * 4u + 3u] = (uint16_t)(v[3] > blk ? v[3] - blk : 0u);
       }
     } else {
-      for (uint32_t g = 0; g < groups; ++g) {
+      uint32_t g = 0;
+#if defined(__aarch64__)
+      for (; g + 4u <= groups; g += 4u) {
+        const uint8_t *p = line + (size_t)g * 5u;
+        const uint8x16x2_t tbl = {{vld1q_u8(p), vld1q_u8(p + 4)}};
+        const uint8x16_t hiBytes = vqtbl2q_u8(tbl, vHiIdx);
+        const uint8x16_t loBytes = vandq_u8(vshlq_u8(vqtbl2q_u8(tbl, vLoIdx), vLoShift), vMask3);
+        const uint16x8_t px0 = vqsubq_u16(vorrq_u16(vshll_n_u8(vget_low_u8(hiBytes), 2), vmovl_u8(vget_low_u8(loBytes))), vBlk);
+        const uint16x8_t px1 = vqsubq_u16(vorrq_u16(vshll_n_u8(vget_high_u8(hiBytes), 2), vmovl_u8(vget_high_u8(loBytes))), vBlk);
+        const uint16x8_t rev0 = vcombine_u16(vrev64_u16(vget_high_u16(px0)), vrev64_u16(vget_low_u16(px0)));
+        const uint16x8_t rev1 = vcombine_u16(vrev64_u16(vget_high_u16(px1)), vrev64_u16(vget_low_u16(px1)));
+        const uint32_t base = w - (g + 4u) * 4u;
+        vst1q_u16(dst + base, rev1);
+        vst1q_u16(dst + base + 8u, rev0);
+      }
+#endif
+      for (; g < groups; ++g) {
         uint32_t v[4];
         sm8750Raw10Group(line + (size_t)g * 5u, v);
         const uint32_t rx = w - 1u - g * 4u;
@@ -540,12 +588,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
   *outB = erhaiIspClampU32(bv, 0u, 1023u);
 }
 
-// Apply AWB scaling, highlight pre-clamp (prevents magenta clipping under high R/B gains),
+// Apply AWB scaling, per-channel sensor-clip highlight recovery (prevents magenta/pink
+// highlights when G clips at full-scale below R/B under ERHAI_ISP_LUT_HEADROOM > 1.0),
 // row-normalized 3x3 linear CCM, and tone/OETF LUT lookup.
-static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
-                                         uint32_t mulR, uint32_t mulG, uint32_t mulB,
-                                         const ErhaiIspCcm *ccm, const uint8_t *lut,
-                                         uint8_t *r8, uint8_t *g8, uint8_t *b8)
+static inline void erhaiIspShadePixelCcmFull(uint32_t lr, uint32_t lg, uint32_t lb,
+                                             uint32_t mulR, uint32_t mulG, uint32_t mulB,
+                                             uint32_t full,
+                                             const ErhaiIspCcm *ccm, const uint8_t *lut,
+                                             uint8_t *r8, uint8_t *g8, uint8_t *b8)
 {
   int32_t ar = (int32_t)((lr * mulR) >> 10);
   int32_t ag = (int32_t)((lg * mulG) >> 10);
@@ -554,12 +604,44 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
   if (ag > 4095) ag = 4095;
   if (ab > 4095) ab = 4095;
 
+  // Lift any sensor-saturated channel smoothly toward max(ar, ag, ab) so clipped white
+  // light sources and their demosaiced edges roll off to neutral white instead of magenta.
+  const uint32_t effFull = full ? full : 959u;
+  const uint32_t clipLo = (effFull * 13u) >> 4; // 81.25% of full-scale
+  const uint32_t clipSpan = effFull > clipLo ? (effFull - clipLo) : 1u;
+  if (lr > clipLo || lg > clipLo || lb > clipLo) {
+    const int32_t hi = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+    if (lr > clipLo && ar < hi) {
+      int32_t t = (int32_t)(((lr - clipLo) * 256u) / clipSpan);
+      if (t > 256) t = 256;
+      ar += ((hi - ar) * t) >> 8;
+    }
+    if (lg > clipLo && ag < hi) {
+      int32_t t = (int32_t)(((lg - clipLo) * 256u) / clipSpan);
+      if (t > 256) t = 256;
+      ag += ((hi - ag) * t) >> 8;
+    }
+    if (lb > clipLo && ab < hi) {
+      int32_t t = (int32_t)(((lb - clipLo) * 256u) / clipSpan);
+      if (t > 256) t = 256;
+      ab += ((hi - ab) * t) >> 8;
+    }
+  }
+
   const int32_t cr = erhaiIspClampI32((ccm->rr * ar + ccm->rg * ag + ccm->rb * ab + 128) >> 8, 0, 4095);
   const int32_t cg = erhaiIspClampI32((ccm->gr * ar + ccm->gg * ag + ccm->gb * ab + 128) >> 8, 0, 4095);
   const int32_t cb = erhaiIspClampI32((ccm->br * ar + ccm->bg * ag + ccm->bb * ab + 128) >> 8, 0, 4095);
   *r8 = lut[cr];
   *g8 = lut[cg];
   *b8 = lut[cb];
+}
+
+static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+                                         uint32_t mulR, uint32_t mulG, uint32_t mulB,
+                                         const ErhaiIspCcm *ccm, const uint8_t *lut,
+                                         uint8_t *r8, uint8_t *g8, uint8_t *b8)
+{
+  erhaiIspShadePixelCcmFull(lr, lg, lb, mulR, mulG, mulB, 959u, ccm, lut, r8, g8, b8);
 }
 
 static inline void erhaiIspShadePixel(uint32_t lr, uint32_t lg, uint32_t lb,
@@ -594,7 +676,123 @@ typedef struct {
   uint32_t strips;
   int is420v;
   int useBilinear;
+  uint32_t full;
 } ErhaiIspRenderJob;
+
+static inline void erhaiIspShade4Pixels(const uint32_t lr[4], const uint32_t lg[4], const uint32_t lb[4],
+                                        uint32_t mulR, uint32_t mulG, uint32_t mulB,
+                                        uint32_t clipLo, const uint16_t *clipT,
+                                        const ErhaiIspCcm *ccm, const uint8_t *lut,
+                                        uint8_t r8[4], uint8_t g8[4], uint8_t b8[4])
+{
+#if defined(__aarch64__)
+  const uint32x4_t vLr = vld1q_u32(lr);
+  const uint32x4_t vLg = vld1q_u32(lg);
+  const uint32x4_t vLb = vld1q_u32(lb);
+  const int32x4_t vMax4095 = vdupq_n_s32(4095);
+  const int32x4_t vZero = vdupq_n_s32(0);
+  int32x4_t vAr = vminq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vmulq_n_u32(vLr, mulR), 10)), vMax4095);
+  int32x4_t vAg = vminq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vmulq_n_u32(vLg, mulG), 10)), vMax4095);
+  int32x4_t vAb = vminq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vmulq_n_u32(vLb, mulB), 10)), vMax4095);
+
+  const uint32x4_t vMaxCh = vmaxq_u32(vmaxq_u32(vLr, vLg), vLb);
+  if (vmaxvq_u32(vMaxCh) > clipLo) {
+    int32_t ar[4], ag[4], ab[4];
+    vst1q_s32(ar, vAr);
+    vst1q_s32(ag, vAg);
+    vst1q_s32(ab, vAb);
+    for (unsigned k = 0; k < 4u; ++k) {
+      if (lr[k] > clipLo || lg[k] > clipLo || lb[k] > clipLo) {
+        const int32_t hi = ar[k] > ag[k] ? (ar[k] > ab[k] ? ar[k] : ab[k]) : (ag[k] > ab[k] ? ag[k] : ab[k]);
+        if (lr[k] > clipLo && ar[k] < hi) ar[k] += ((hi - ar[k]) * (int32_t)clipT[lr[k]]) >> 8;
+        if (lg[k] > clipLo && ag[k] < hi) ag[k] += ((hi - ag[k]) * (int32_t)clipT[lg[k]]) >> 8;
+        if (lb[k] > clipLo && ab[k] < hi) ab[k] += ((hi - ab[k]) * (int32_t)clipT[lb[k]]) >> 8;
+      }
+    }
+    vAr = vld1q_s32(ar);
+    vAg = vld1q_s32(ag);
+    vAb = vld1q_s32(ab);
+  }
+
+  const int32x4_t v128 = vdupq_n_s32(128);
+  int32x4_t vCr = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v128, vAr, ccm->rr), vAg, ccm->rg), vAb, ccm->rb);
+  int32x4_t vCg = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v128, vAr, ccm->gr), vAg, ccm->gg), vAb, ccm->gb);
+  int32x4_t vCb = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v128, vAr, ccm->br), vAg, ccm->bg), vAb, ccm->bb);
+  vCr = vminq_s32(vmaxq_s32(vshrq_n_s32(vCr, 8), vZero), vMax4095);
+  vCg = vminq_s32(vmaxq_s32(vshrq_n_s32(vCg, 8), vZero), vMax4095);
+  vCb = vminq_s32(vmaxq_s32(vshrq_n_s32(vCb, 8), vZero), vMax4095);
+  int32_t cr[4], cg[4], cb[4];
+  vst1q_s32(cr, vCr);
+  vst1q_s32(cg, vCg);
+  vst1q_s32(cb, vCb);
+  r8[0] = lut[cr[0]]; r8[1] = lut[cr[1]]; r8[2] = lut[cr[2]]; r8[3] = lut[cr[3]];
+  g8[0] = lut[cg[0]]; g8[1] = lut[cg[1]]; g8[2] = lut[cg[2]]; g8[3] = lut[cg[3]];
+  b8[0] = lut[cb[0]]; b8[1] = lut[cb[1]]; b8[2] = lut[cb[2]]; b8[3] = lut[cb[3]];
+#else
+  (void)clipLo; (void)clipT;
+  for (unsigned k = 0; k < 4u; ++k) {
+    erhaiIspShadePixelCcmFull(lr[k], lg[k], lb[k], mulR, mulG, mulB, 959u, ccm, lut, &r8[k], &g8[k], &b8[k]);
+  }
+#endif
+}
+
+// Fast row-hoisted Malvar-He-Cutler 5x5 demosaic (avoids per-pixel 2D multiply).
+static inline void erhaiIspSampleRgbRow(const uint16_t *rM2, const uint16_t *rM1,
+                                        const uint16_t *r0, const uint16_t *rP1,
+                                        const uint16_t *rP2, uint32_t sx, uint32_t rowPhase,
+                                        uint32_t *outR, uint32_t *outG, uint32_t *outB)
+{
+  const int32_t c0 = (int32_t)r0[sx];
+  const uint32_t phase = rowPhase ^ (sx & 1u);
+  int32_t rv, gv, bv;
+  if (phase == 0u || phase == 3u) {
+    const int32_t hv1 = (int32_t)r0[sx - 1u] + r0[sx + 1u] + rM1[sx] + rP1[sx];
+    const int32_t hv2 = (int32_t)r0[sx - 2u] + r0[sx + 2u] + rM2[sx] + rP2[sx];
+    const int32_t dg1 = (int32_t)rM1[sx - 1u] + rM1[sx + 1u] + rP1[sx - 1u] + rP1[sx + 1u];
+    const int32_t g = (4 * c0 + 2 * hv1 - hv2 + 4) >> 3;
+    const int32_t opp = (12 * c0 + 4 * dg1 - 3 * hv2 + 8) >> 4;
+    if (phase == 0u) { rv = c0; gv = g; bv = opp; }
+    else             { rv = opp; gv = g; bv = c0; }
+  } else {
+    const int32_t diag = (int32_t)rM1[sx - 1u] + rM1[sx + 1u] + rP1[sx - 1u] + rP1[sx + 1u];
+    const int32_t h2 = (int32_t)r0[sx - 2u] + r0[sx + 2u];
+    const int32_t v2 = (int32_t)rM2[sx] + rP2[sx];
+    const int32_t h1 = (int32_t)r0[sx - 1u] + r0[sx + 1u];
+    const int32_t v1 = (int32_t)rM1[sx] + rP1[sx];
+    const int32_t chH = (10 * c0 + 8 * h1 - 2 * (h2 + diag) + v2 + 8) >> 4;
+    const int32_t chV = (10 * c0 + 8 * v1 - 2 * (v2 + diag) + h2 + 8) >> 4;
+    gv = c0;
+    if (phase == 1u) { rv = chH; bv = chV; }
+    else             { rv = chV; bv = chH; }
+  }
+  *outR = erhaiIspClampU32(rv, 0u, 1023u);
+  *outG = erhaiIspClampU32(gv, 0u, 1023u);
+  *outB = erhaiIspClampU32(bv, 0u, 1023u);
+}
+
+static inline void erhaiIspSampleRgbBilinearRow(const uint16_t *rM1, const uint16_t *r0,
+                                                const uint16_t *rP1, uint32_t sx, uint32_t rowPhase,
+                                                uint32_t *outR, uint32_t *outG, uint32_t *outB)
+{
+  const uint32_t phase = rowPhase ^ (sx & 1u);
+  if (phase == 0u) {
+    *outR = r0[sx];
+    *outG = ((uint32_t)r0[sx - 1u] + r0[sx + 1u] + rM1[sx] + rP1[sx] + 2u) >> 2;
+    *outB = ((uint32_t)rM1[sx - 1u] + rM1[sx + 1u] + rP1[sx - 1u] + rP1[sx + 1u] + 2u) >> 2;
+  } else if (phase == 1u) {
+    *outR = ((uint32_t)r0[sx - 1u] + r0[sx + 1u] + 1u) >> 1;
+    *outG = r0[sx];
+    *outB = ((uint32_t)rM1[sx] + rP1[sx] + 1u) >> 1;
+  } else if (phase == 2u) {
+    *outR = ((uint32_t)rM1[sx] + rP1[sx] + 1u) >> 1;
+    *outG = r0[sx];
+    *outB = ((uint32_t)r0[sx - 1u] + r0[sx + 1u] + 1u) >> 1;
+  } else {
+    *outR = ((uint32_t)rM1[sx - 1u] + rM1[sx + 1u] + rP1[sx - 1u] + rP1[sx + 1u] + 2u) >> 2;
+    *outG = ((uint32_t)r0[sx - 1u] + r0[sx + 1u] + rM1[sx] + rP1[sx] + 2u) >> 2;
+    *outB = r0[sx];
+  }
+}
 
 static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t by0, uint32_t by1)
 {
@@ -607,10 +805,35 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
   const uint32_t mulR = job->mulR, mulG = job->mulG, mulB = job->mulB;
   const ErhaiIspCcm ccm = job->ccm;
   const int useBilinear = job->useBilinear;
+  const uint32_t full = job->full ? job->full : 959u;
+#if defined(__aarch64__)
+  const uint32_t clipLo = (full * 13u) >> 4;
+  const uint32_t clipSpan = full > clipLo ? (full - clipLo) : 1u;
+  uint16_t clipT[1024];
+  for (uint32_t v = 0; v < 1024u; ++v) {
+    if (v <= clipLo) clipT[v] = 0u;
+    else {
+      uint32_t t = ((v - clipLo) * 256u) / clipSpan;
+      clipT[v] = (uint16_t)(t > 256u ? 256u : t);
+    }
+  }
+#endif
   const uint64_t stepX = ((uint64_t)job->cropW << 20) / dstW;
   const uint64_t stepY = ((uint64_t)job->cropH << 20) / dstH;
   const uint64_t baseX = (uint64_t)job->cropX << 20;
   uint64_t yPos = ((uint64_t)job->cropY << 20) + (uint64_t)(by0 * 2u) * stepY;
+
+  uint32_t sxStack[4096];
+  const int useSxTab = (dstW <= 4096u);
+  if (useSxTab) {
+    uint64_t xp = baseX;
+    for (uint32_t x = 0; x < dstW; ++x) {
+      uint32_t sx = (uint32_t)(xp >> 20);
+      xp += stepX;
+      if (sx < minS) sx = minS; else if (sx > maxSx) sx = maxSx;
+      sxStack[x] = sx;
+    }
+  }
 
   for (uint32_t by = by0; by < by1; ++by) {
     const uint32_t oy0 = by * 2u;
@@ -622,6 +845,18 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
     if (sy0 < minS) sy0 = minS; else if (sy0 > maxSy) sy0 = maxSy;
     if (sy1 < minS) sy1 = minS; else if (sy1 > maxSy) sy1 = maxSy;
 
+    const uint32_t srcW = job->srcW;
+    const uint16_t *y0r0 = job->lin + (size_t)sy0 * srcW;
+    const uint16_t *y0rM1 = y0r0 - srcW, *y0rP1 = y0r0 + srcW;
+    const uint16_t *y0rM2 = useBilinear ? y0rM1 : (y0rM1 - srcW);
+    const uint16_t *y0rP2 = useBilinear ? y0rP1 : (y0rP1 + srcW);
+    const uint16_t *y1r0 = job->lin + (size_t)sy1 * srcW;
+    const uint16_t *y1rM1 = y1r0 - srcW, *y1rP1 = y1r0 + srcW;
+    const uint16_t *y1rM2 = useBilinear ? y1rM1 : (y1rM1 - srcW);
+    const uint16_t *y1rP2 = useBilinear ? y1rP1 : (y1rP1 + srcW);
+    const uint32_t rowPhase0 = sm8750BayerPhase(job->effBayer, sy0, 0u);
+    const uint32_t rowPhase1 = sm8750BayerPhase(job->effBayer, sy1, 0u);
+
     uint64_t xPos = baseX;
     if (job->is420v) {
       uint8_t *yRow0 = job->plane0 + (size_t)oy0 * job->stride0;
@@ -631,43 +866,45 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
       for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
         const uint32_t ox0 = bx * 2u;
         const uint32_t ox1 = ox0 + 1u;
-        uint32_t sx0 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        uint32_t sx1 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;
-        if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;
-
-        uint32_t rSum = 0, gSum = 0, bSum = 0;
-        const uint32_t sxs[4] = {sx0, sx1, sx0, sx1};
-        const uint32_t sys[4] = {sy0, sy0, sy1, sy1};
-        uint8_t yv[4];
-
-        for (unsigned k = 0; k < 4u; ++k) {
-          uint32_t lr, lg, lb;
-          uint8_t r8, g8, b8;
-          if (useBilinear)
-            erhaiIspSampleRgbBilinear(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          else
-            erhaiIspSampleRgb(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          erhaiIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);
-          rSum += r8;
-          gSum += g8;
-          bSum += b8;
-          // BT.709 video-range Y [16..235]: 0.182586*R + 0.614231*G + 0.062007*B + 16
-          const int32_t yVal = ((47 * (int32_t)r8 + 157 * (int32_t)g8 + 16 * (int32_t)b8 + 128) >> 8) + 16;
-          yv[k] = erhaiIspClampU8(yVal, 16, 235);
+        uint32_t sx0, sx1;
+        if (useSxTab) {
+          sx0 = sxStack[ox0];
+          sx1 = sxStack[ox1];
+        } else {
+          sx0 = (uint32_t)(xPos >> 20); xPos += stepX;
+          sx1 = (uint32_t)(xPos >> 20); xPos += stepX;
+          if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;
+          if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;
         }
 
-        yRow0[ox0] = yv[0];
-        yRow0[ox1] = yv[1];
-        yRow1[ox0] = yv[2];
-        yRow1[ox1] = yv[3];
+        uint32_t lr[4], lg[4], lb[4];
+        if (useBilinear) {
+          erhaiIspSampleRgbBilinearRow(y0rM1, y0r0, y0rP1, sx0, rowPhase0, &lr[0], &lg[0], &lb[0]);
+          erhaiIspSampleRgbBilinearRow(y0rM1, y0r0, y0rP1, sx1, rowPhase0, &lr[1], &lg[1], &lb[1]);
+          erhaiIspSampleRgbBilinearRow(y1rM1, y1r0, y1rP1, sx0, rowPhase1, &lr[2], &lg[2], &lb[2]);
+          erhaiIspSampleRgbBilinearRow(y1rM1, y1r0, y1rP1, sx1, rowPhase1, &lr[3], &lg[3], &lb[3]);
+        } else {
+          erhaiIspSampleRgbRow(y0rM2, y0rM1, y0r0, y0rP1, y0rP2, sx0, rowPhase0, &lr[0], &lg[0], &lb[0]);
+          erhaiIspSampleRgbRow(y0rM2, y0rM1, y0r0, y0rP1, y0rP2, sx1, rowPhase0, &lr[1], &lg[1], &lb[1]);
+          erhaiIspSampleRgbRow(y1rM2, y1rM1, y1r0, y1rP1, y1rP2, sx0, rowPhase1, &lr[2], &lg[2], &lb[2]);
+          erhaiIspSampleRgbRow(y1rM2, y1rM1, y1r0, y1rP1, y1rP2, sx1, rowPhase1, &lr[3], &lg[3], &lb[3]);
+        }
 
-        const int32_t ra = (int32_t)((rSum + 2u) >> 2);
-        const int32_t ga = (int32_t)((gSum + 2u) >> 2);
-        const int32_t ba = (int32_t)((bSum + 2u) >> 2);
-        // BT.709 video-range Cb/Cr [16..240] (zero-sum rows so neutral gray maps cleanly to 128)
+        uint8_t r8[4], g8[4], b8[4];
+#if defined(__aarch64__)
+        erhaiIspShade4Pixels(lr, lg, lb, mulR, mulG, mulB, clipLo, clipT, &ccm, lut, r8, g8, b8);
+#else
+        for (unsigned k = 0; k < 4u; ++k)
+          erhaiIspShadePixelCcmFull(lr[k], lg[k], lb[k], mulR, mulG, mulB, full, &ccm, lut, &r8[k], &g8[k], &b8[k]);
+#endif
+        yRow0[ox0] = erhaiIspClampU8(((47 * (int32_t)r8[0] + 157 * (int32_t)g8[0] + 16 * (int32_t)b8[0] + 128) >> 8) + 16, 16, 235);
+        yRow0[ox1] = erhaiIspClampU8(((47 * (int32_t)r8[1] + 157 * (int32_t)g8[1] + 16 * (int32_t)b8[1] + 128) >> 8) + 16, 16, 235);
+        yRow1[ox0] = erhaiIspClampU8(((47 * (int32_t)r8[2] + 157 * (int32_t)g8[2] + 16 * (int32_t)b8[2] + 128) >> 8) + 16, 16, 235);
+        yRow1[ox1] = erhaiIspClampU8(((47 * (int32_t)r8[3] + 157 * (int32_t)g8[3] + 16 * (int32_t)b8[3] + 128) >> 8) + 16, 16, 235);
+
+        const int32_t ra = (int32_t)(((uint32_t)r8[0] + r8[1] + r8[2] + r8[3] + 2u) >> 2);
+        const int32_t ga = (int32_t)(((uint32_t)g8[0] + g8[1] + g8[2] + g8[3] + 2u) >> 2);
+        const int32_t ba = (int32_t)(((uint32_t)b8[0] + b8[1] + b8[2] + b8[3] + 2u) >> 2);
         const int32_t cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;
         const int32_t cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;
         uvRow[ox0] = erhaiIspClampU8(cb, 16, 240);
@@ -679,27 +916,40 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
       for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
         const uint32_t ox0 = bx * 2u;
         const uint32_t ox1 = ox0 + 1u;
-        uint32_t sx0 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        uint32_t sx1 = (uint32_t)(xPos >> 20);
-        xPos += stepX;
-        if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;
-        if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;
-
-        const uint32_t sxs[4] = {sx0, sx1, sx0, sx1};
-        const uint32_t sys[4] = {sy0, sy0, sy1, sy1};
+        uint32_t sx0, sx1;
+        if (useSxTab) {
+          sx0 = sxStack[ox0];
+          sx1 = sxStack[ox1];
+        } else {
+          sx0 = (uint32_t)(xPos >> 20); xPos += stepX;
+          sx1 = (uint32_t)(xPos >> 20); xPos += stepX;
+          if (sx0 < minS) sx0 = minS; else if (sx0 > maxSx) sx0 = maxSx;
+          if (sx1 < minS) sx1 = minS; else if (sx1 > maxSx) sx1 = maxSx;
+        }
+        uint32_t lr[4], lg[4], lb[4];
+        if (useBilinear) {
+          erhaiIspSampleRgbBilinear(job->lin, job->srcW, sx0, sy0, job->effBayer, &lr[0], &lg[0], &lb[0]);
+          erhaiIspSampleRgbBilinear(job->lin, job->srcW, sx1, sy0, job->effBayer, &lr[1], &lg[1], &lb[1]);
+          erhaiIspSampleRgbBilinear(job->lin, job->srcW, sx0, sy1, job->effBayer, &lr[2], &lg[2], &lb[2]);
+          erhaiIspSampleRgbBilinear(job->lin, job->srcW, sx1, sy1, job->effBayer, &lr[3], &lg[3], &lb[3]);
+        } else {
+          erhaiIspSampleRgb(job->lin, job->srcW, sx0, sy0, job->effBayer, &lr[0], &lg[0], &lb[0]);
+          erhaiIspSampleRgb(job->lin, job->srcW, sx1, sy0, job->effBayer, &lr[1], &lg[1], &lb[1]);
+          erhaiIspSampleRgb(job->lin, job->srcW, sx0, sy1, job->effBayer, &lr[2], &lg[2], &lb[2]);
+          erhaiIspSampleRgb(job->lin, job->srcW, sx1, sy1, job->effBayer, &lr[3], &lg[3], &lb[3]);
+        }
+        uint8_t r8[4], g8[4], b8[4];
+#if defined(__aarch64__)
+        erhaiIspShade4Pixels(lr, lg, lb, mulR, mulG, mulB, clipLo, clipT, &ccm, lut, r8, g8, b8);
+#else
+        for (unsigned k = 0; k < 4u; ++k)
+          erhaiIspShadePixelCcmFull(lr[k], lg[k], lb[k], mulR, mulG, mulB, full, &ccm, lut, &r8[k], &g8[k], &b8[k]);
+#endif
         uint8_t *dsts[4] = {row0 + ox0 * 4u, row0 + ox1 * 4u, row1 + ox0 * 4u, row1 + ox1 * 4u};
         for (unsigned k = 0; k < 4u; ++k) {
-          uint32_t lr, lg, lb;
-          uint8_t r8, g8, b8;
-          if (useBilinear)
-            erhaiIspSampleRgbBilinear(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          else
-            erhaiIspSampleRgb(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
-          erhaiIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);
-          dsts[k][0] = b8;
-          dsts[k][1] = g8;
-          dsts[k][2] = r8;
+          dsts[k][0] = b8[k];
+          dsts[k][1] = g8[k];
+          dsts[k][2] = r8[k];
           dsts[k][3] = 255u;
         }
       }
@@ -777,6 +1027,224 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
   return (sum * (int32_t)recip[wSum] + 16384) >> 15;
 }
 
+#if defined(__aarch64__)
+// 16-pixel-wide bit-exact ARM NEON 13-tap 5x5 diamond Sigma luma filter.
+static inline void erhaiIspSigmaY5RowNeon(const uint8_t *srcM2, const uint8_t *srcM1,
+                                          const uint8_t *src, const uint8_t *srcP1,
+                                          const uint8_t *srcP2, uint32_t w, int32_t thresh,
+                                          const uint16_t recip[21], uint8_t *outRow)
+{
+  const uint8x16_t vThresh = vdupq_n_u8((uint8_t)(thresh < 0 ? 0 : (thresh > 255 ? 255 : thresh)));
+  const uint8x16_t vOne = vdupq_n_u8(1u);
+  const uint8x16_t vTwo = vdupq_n_u8(2u);
+  const uint32x4_t vHalf = vdupq_n_u32(16384u);
+
+  // Split kRecipQ15[0..20] into low/high byte 32-byte LUTs for branchless vqtbl2q_u8 lookup.
+  static const uint8_t kRecipLo[32] = {
+      0x00, 0x00, 0x00, 0xab, 0x00, 0x9a, 0x55, 0x49, 0x00, 0x39, 0xcd,
+      0xa3, 0xab, 0xd9, 0x25, 0x89, 0x00, 0x88, 0x1c, 0xbd, 0x66,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  static const uint8_t kRecipHi[32] = {
+      0x00, 0x80, 0x40, 0x2a, 0x20, 0x19, 0x15, 0x12, 0x10, 0x0e, 0x0c,
+      0x0b, 0x0a, 0x09, 0x09, 0x08, 0x08, 0x07, 0x07, 0x06, 0x06,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const uint8x16x2_t vRecLo = {{vld1q_u8(kRecipLo), vld1q_u8(kRecipLo + 16)}};
+  const uint8x16x2_t vRecHi = {{vld1q_u8(kRecipHi), vld1q_u8(kRecipHi + 16)}};
+
+  outRow[0] = src[0];
+  outRow[1] = src[1];
+  uint32_t x = 2u;
+  for (; x + 18u <= w; x += 16u) {
+    const uint8x16_t c = vld1q_u8(src + x);
+    uint16x8_t sumLo = vshll_n_u8(vget_low_u8(c), 2);
+    uint16x8_t sumHi = vshll_n_u8(vget_high_u8(c), 2);
+    uint8x16_t wSum = vdupq_n_u8(4u);
+
+#define ERHAI_ACC_W2(ptr)                                                     \
+  do {                                                                        \
+    const uint8x16_t n = vld1q_u8(ptr);                                       \
+    const uint8x16_t m = vcleq_u8(vabdq_u8(n, c), vThresh);                   \
+    const uint8x16_t nv = vandq_u8(n, m);                                     \
+    sumLo = vaddq_u16(sumLo, vshll_n_u8(vget_low_u8(nv), 1));                 \
+    sumHi = vaddq_u16(sumHi, vshll_n_u8(vget_high_u8(nv), 1));                \
+    wSum = vaddq_u8(wSum, vandq_u8(m, vTwo));                                 \
+  } while (0)
+
+#define ERHAI_ACC_W1(ptr)                                                     \
+  do {                                                                        \
+    const uint8x16_t n = vld1q_u8(ptr);                                       \
+    const uint8x16_t m = vcleq_u8(vabdq_u8(n, c), vThresh);                   \
+    const uint8x16_t nv = vandq_u8(n, m);                                     \
+    sumLo = vaddw_u8(sumLo, vget_low_u8(nv));                                 \
+    sumHi = vaddw_u8(sumHi, vget_high_u8(nv));                                \
+    wSum = vaddq_u8(wSum, vandq_u8(m, vOne));                                 \
+  } while (0)
+
+    ERHAI_ACC_W2(src + x - 1u);
+    ERHAI_ACC_W2(src + x + 1u);
+    ERHAI_ACC_W2(srcM1 + x);
+    ERHAI_ACC_W2(srcP1 + x);
+    ERHAI_ACC_W1(srcM1 + x - 1u);
+    ERHAI_ACC_W1(srcM1 + x + 1u);
+    ERHAI_ACC_W1(srcP1 + x - 1u);
+    ERHAI_ACC_W1(srcP1 + x + 1u);
+    ERHAI_ACC_W1(src + x - 2u);
+    ERHAI_ACC_W1(src + x + 2u);
+    ERHAI_ACC_W1(srcM2 + x);
+    ERHAI_ACC_W1(srcP2 + x);
+#undef ERHAI_ACC_W2
+#undef ERHAI_ACC_W1
+
+    const uint8x16_t rLo8 = vqtbl2q_u8(vRecLo, wSum);
+    const uint8x16_t rHi8 = vqtbl2q_u8(vRecHi, wSum);
+    const uint16x8_t invLo = vorrq_u16(vmovl_u8(vget_low_u8(rLo8)), vshll_n_u8(vget_low_u8(rHi8), 8));
+    const uint16x8_t invHi = vorrq_u16(vmovl_u8(vget_high_u8(rLo8)), vshll_n_u8(vget_high_u8(rHi8), 8));
+
+    const uint32x4_t p0 = vshrq_n_u32(vmlal_u16(vHalf, vget_low_u16(sumLo), vget_low_u16(invLo)), 15);
+    const uint32x4_t p1 = vshrq_n_u32(vmlal_u16(vHalf, vget_high_u16(sumLo), vget_high_u16(invLo)), 15);
+    const uint32x4_t p2 = vshrq_n_u32(vmlal_u16(vHalf, vget_low_u16(sumHi), vget_low_u16(invHi)), 15);
+    const uint32x4_t p3 = vshrq_n_u32(vmlal_u16(vHalf, vget_high_u16(sumHi), vget_high_u16(invHi)), 15);
+
+    const uint16x8_t qLo = vcombine_u16(vmovn_u32(p0), vmovn_u32(p1));
+    const uint16x8_t qHi = vcombine_u16(vmovn_u32(p2), vmovn_u32(p3));
+    vst1q_u8(outRow + x, vcombine_u8(vmovn_u16(qLo), vmovn_u16(qHi)));
+  }
+  for (; x + 2u < w; ++x)
+    outRow[x] = (uint8_t)erhaiIspSigmaY5(srcM2, srcM1, src, srcP1, srcP2, x, thresh, recip);
+  for (; x < w; ++x)
+    outRow[x] = src[x];
+}
+
+// 8-pair-wide (16-byte) bit-exact ARM NEON 13-tap 5x5 diamond luma-gated UV spatial filter.
+static inline void erhaiIspSigmaUv5RowNeon(const uint8_t *uvM2, const uint8_t *uvM1,
+                                           const uint8_t *uv0, const uint8_t *uvP1,
+                                           const uint8_t *uvP2,
+                                           const uint8_t *yM2, const uint8_t *yM1,
+                                           const uint8_t *y0, const uint8_t *yP1,
+                                           const uint8_t *yP2,
+                                           uint32_t uvW, int32_t uvSpT, int32_t uvYG,
+                                           const uint16_t recip[21], uint8_t *outUv)
+{
+  const uint8x16_t vUvT = vdupq_n_u8((uint8_t)(uvSpT < 0 ? 0 : (uvSpT > 255 ? 255 : uvSpT)));
+  const uint8x16_t vYgT = vdupq_n_u8((uint8_t)(uvYG < 0 ? 0 : (uvYG > 255 ? 255 : uvYG)));
+  const uint8x16_t vOne = vdupq_n_u8(1u);
+  const uint8x16_t vTwo = vdupq_n_u8(2u);
+  const uint32x4_t vHalf = vdupq_n_u32(16384u);
+  static const uint8_t kRecipLo[32] = {
+      0x00, 0x00, 0x00, 0xab, 0x00, 0x9a, 0x55, 0x49, 0x00, 0x39, 0xcd,
+      0xa3, 0xab, 0xd9, 0x25, 0x89, 0x00, 0x88, 0x1c, 0xbd, 0x66,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  static const uint8_t kRecipHi[32] = {
+      0x00, 0x80, 0x40, 0x2a, 0x20, 0x19, 0x15, 0x12, 0x10, 0x0e, 0x0c,
+      0x0b, 0x0a, 0x09, 0x09, 0x08, 0x08, 0x07, 0x07, 0x06, 0x06,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const uint8x16x2_t vRecLo = {{vld1q_u8(kRecipLo), vld1q_u8(kRecipLo + 16)}};
+  const uint8x16x2_t vRecHi = {{vld1q_u8(kRecipHi), vld1q_u8(kRecipHi + 16)}};
+
+  outUv[0] = uv0[0]; outUv[1] = uv0[1];
+  outUv[2] = uv0[2]; outUv[3] = uv0[3];
+  uint32_t bx = 2u;
+  for (; bx + 18u <= uvW; bx += 16u) {
+    const uint32_t ox = bx * 2u;
+    const uint8x16x2_t cUv = vld2q_u8(uv0 + ox);
+    const uint8x16_t cCb = cUv.val[0];
+    const uint8x16_t cCr = cUv.val[1];
+    const uint8x16_t yc = vld2q_u8(y0 + ox).val[0];
+
+    uint16x8_t cbLo = vshll_n_u8(vget_low_u8(cCb), 2), cbHi = vshll_n_u8(vget_high_u8(cCb), 2);
+    uint16x8_t crLo = vshll_n_u8(vget_low_u8(cCr), 2), crHi = vshll_n_u8(vget_high_u8(cCr), 2);
+    uint8x16_t wSum = vdupq_n_u8(4u);
+
+#define ERHAI_UV_ACC(uPtr, yPtr, isW2)                                        \
+  do {                                                                        \
+    const uint8x16x2_t nUv = vld2q_u8(uPtr);                                  \
+    const uint8x16_t ny = vld2q_u8(yPtr).val[0];                              \
+    const uint8x16_t m = vandq_u8(                                            \
+        vandq_u8(vcleq_u8(vabdq_u8(nUv.val[0], cCb), vUvT),                   \
+                 vcleq_u8(vabdq_u8(nUv.val[1], cCr), vUvT)),                  \
+        vcleq_u8(vabdq_u8(ny, yc), vYgT));                                    \
+    const uint8x16_t cbv = vandq_u8(nUv.val[0], m);                           \
+    const uint8x16_t crv = vandq_u8(nUv.val[1], m);                           \
+    if (isW2) {                                                               \
+      cbLo = vaddq_u16(cbLo, vshll_n_u8(vget_low_u8(cbv), 1));                \
+      cbHi = vaddq_u16(cbHi, vshll_n_u8(vget_high_u8(cbv), 1));               \
+      crLo = vaddq_u16(crLo, vshll_n_u8(vget_low_u8(crv), 1));                \
+      crHi = vaddq_u16(crHi, vshll_n_u8(vget_high_u8(crv), 1));               \
+      wSum = vaddq_u8(wSum, vandq_u8(m, vTwo));                               \
+    } else {                                                                  \
+      cbLo = vaddw_u8(cbLo, vget_low_u8(cbv));                                \
+      cbHi = vaddw_u8(cbHi, vget_high_u8(cbv));                               \
+      crLo = vaddw_u8(crLo, vget_low_u8(crv));                                \
+      crHi = vaddw_u8(crHi, vget_high_u8(crv));                               \
+      wSum = vaddq_u8(wSum, vandq_u8(m, vOne));                               \
+    }                                                                         \
+  } while (0)
+
+    ERHAI_UV_ACC(uv0 + ox - 2u,  y0 + ox - 2u,  1);
+    ERHAI_UV_ACC(uv0 + ox + 2u,  y0 + ox + 2u,  1);
+    ERHAI_UV_ACC(uvM1 + ox,      yM1 + ox,      1);
+    ERHAI_UV_ACC(uvP1 + ox,      yP1 + ox,      1);
+    ERHAI_UV_ACC(uvM1 + ox - 2u, yM1 + ox - 2u, 0);
+    ERHAI_UV_ACC(uvM1 + ox + 2u, yM1 + ox + 2u, 0);
+    ERHAI_UV_ACC(uvP1 + ox - 2u, yP1 + ox - 2u, 0);
+    ERHAI_UV_ACC(uvP1 + ox + 2u, yP1 + ox + 2u, 0);
+    ERHAI_UV_ACC(uv0 + ox - 4u,  y0 + ox - 4u,  0);
+    ERHAI_UV_ACC(uv0 + ox + 4u,  y0 + ox + 4u,  0);
+    ERHAI_UV_ACC(uvM2 + ox,      yM2 + ox,      0);
+    ERHAI_UV_ACC(uvP2 + ox,      yP2 + ox,      0);
+#undef ERHAI_UV_ACC
+
+    const uint8x16_t rLo8 = vqtbl2q_u8(vRecLo, wSum);
+    const uint8x16_t rHi8 = vqtbl2q_u8(vRecHi, wSum);
+    const uint16x8_t invLo = vorrq_u16(vmovl_u8(vget_low_u8(rLo8)), vshll_n_u8(vget_low_u8(rHi8), 8));
+    const uint16x8_t invHi = vorrq_u16(vmovl_u8(vget_high_u8(rLo8)), vshll_n_u8(vget_high_u8(rHi8), 8));
+
+    const uint8x16_t outCb = vcombine_u8(
+        vmovn_u16(vcombine_u16(vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_low_u16(cbLo), vget_low_u16(invLo)), 15)),
+                               vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_high_u16(cbLo), vget_high_u16(invLo)), 15)))),
+        vmovn_u16(vcombine_u16(vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_low_u16(cbHi), vget_low_u16(invHi)), 15)),
+                               vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_high_u16(cbHi), vget_high_u16(invHi)), 15)))));
+    const uint8x16_t outCr = vcombine_u8(
+        vmovn_u16(vcombine_u16(vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_low_u16(crLo), vget_low_u16(invLo)), 15)),
+                               vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_high_u16(crLo), vget_high_u16(invLo)), 15)))),
+        vmovn_u16(vcombine_u16(vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_low_u16(crHi), vget_low_u16(invHi)), 15)),
+                               vmovn_u32(vshrq_n_u32(vmlal_u16(vHalf, vget_high_u16(crHi), vget_high_u16(invHi)), 15)))));
+    const uint8x16x2_t res = {{outCb, outCr}};
+    vst2q_u8(outUv + ox, res);
+  }
+  for (; bx < uvW; ++bx) {
+    const uint32_t ox0 = bx * 2u, ox1 = ox0 + 1u;
+    if (bx >= 2u && bx + 2u < uvW) {
+      const int32_t cCb = uv0[ox0], cCr = uv0[ox1], yc = y0[ox0];
+      int32_t sumCb = cCb * 4, sumCr = cCr * 4, wSum = 4;
+      const uint8_t *uPtrs[12] = {
+          uv0 + ox0 - 2u,  uv0 + ox0 + 2u,  uvM1 + ox0,      uvP1 + ox0,
+          uvM1 + ox0 - 2u, uvM1 + ox0 + 2u, uvP1 + ox0 - 2u, uvP1 + ox0 + 2u,
+          uv0 + ox0 - 4u,  uv0 + ox0 + 4u,  uvM2 + ox0,      uvP2 + ox0};
+      const uint8_t yVals[12] = {
+          y0[ox0 - 2u],  y0[ox0 + 2u],  yM1[ox0],      yP1[ox0],
+          yM1[ox0 - 2u], yM1[ox0 + 2u], yP1[ox0 - 2u], yP1[ox0 + 2u],
+          y0[ox0 - 4u],  y0[ox0 + 4u],  yM2[ox0],      yP2[ox0]};
+      static const int32_t kDW[12] = {2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1};
+      for (int i = 0; i < 12; ++i) {
+        const int32_t nCb = uPtrs[i][0], nCr = uPtrs[i][1];
+        const int32_t ok = (int32_t)(erhaiIspAbsI32(nCb - cCb) <= uvSpT) &
+                           (int32_t)(erhaiIspAbsI32(nCr - cCr) <= uvSpT) &
+                           (int32_t)(erhaiIspAbsI32((int32_t)yVals[i] - yc) <= uvYG);
+        const int32_t wt = ok ? kDW[i] : 0;
+        sumCb += nCb * wt; sumCr += nCr * wt; wSum += wt;
+      }
+      const int32_t inv = (int32_t)recip[wSum];
+      outUv[ox0] = (uint8_t)((sumCb * inv + 16384) >> 15);
+      outUv[ox1] = (uint8_t)((sumCr * inv + 16384) >> 15);
+    } else {
+      outUv[ox0] = uv0[ox0];
+      outUv[ox1] = uv0[ox1];
+    }
+  }
+}
+#endif
+
 static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t by0, uint32_t by1)
 {
   // Q15 reciprocals for 13-tap 5x5 diamond weight sums in [1..20].
@@ -801,6 +1269,10 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
   const int32_t ySlope = job->yBlkSlope;
   const int32_t uvSlope = job->uvBlkSlope;
   const int prevValid = job->prevValid;
+#if defined(__aarch64__)
+  uint8_t yRowBuf0[4096], yRowBuf1[4096], uvRowBuf[4096];
+  const int useNeonRow = (w <= 4096u && w >= 20u);
+#endif
 
   for (uint32_t by = by0; by < by1; ++by) {
     const uint32_t oy0 = by * 2u;
@@ -831,6 +1303,96 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
     const int innerY0 = (oy0 >= 2u && oy0 + 2u < h);
     const int innerY1 = (oy1 >= 2u && oy1 + 2u < h);
     const int innerUvY = (by >= 2u && by + 2u < uvH);
+
+#if defined(__aarch64__)
+    if (useNeonRow) {
+      const uint8_t *y2d0 = s0;
+      const uint8_t *y2d1 = s1;
+      const uint8_t *uv2d = uv0;
+      if (innerY0) {
+        erhaiIspSigmaY5RowNeon(s0M2, s0M1, s0, s1, s1P1, w, ySpT, kRecipQ15, yRowBuf0);
+        y2d0 = yRowBuf0;
+      }
+      if (innerY1) {
+        erhaiIspSigmaY5RowNeon(s0M1, s0, s1, s1P1, s1P2, w, ySpT, kRecipQ15, yRowBuf1);
+        y2d1 = yRowBuf1;
+      }
+      if (innerUvY) {
+        erhaiIspSigmaUv5RowNeon(uvM2, uvM1, uv0, uvP1, uvP2, yM2, yM1, s0, yP1, yP2,
+                                uvW, uvSpT, uvYG, kRecipQ15, uvRowBuf);
+        uv2d = uvRowBuf;
+      }
+
+      if (!prevValid) {
+        const uint8x16_t vYMin = vdupq_n_u8(16u), vYMax = vdupq_n_u8(235u);
+        const uint8x16_t vUvMin = vdupq_n_u8(16u), vUvMax = vdupq_n_u8(240u);
+        uint32_t x = 0u;
+        for (; x + 16u <= w; x += 16u) {
+          const uint8x16_t c0 = vminq_u8(vmaxq_u8(vld1q_u8(y2d0 + x), vYMin), vYMax);
+          const uint8x16_t c1 = vminq_u8(vmaxq_u8(vld1q_u8(y2d1 + x), vYMin), vYMax);
+          const uint8x16_t cu = vminq_u8(vmaxq_u8(vld1q_u8(uv2d + x), vUvMin), vUvMax);
+          vst1q_u8(pY0 + x, c0); vst1q_u8(dY0 + x, c0);
+          vst1q_u8(pY1 + x, c1); vst1q_u8(dY1 + x, c1);
+          vst1q_u8(prevUv + x, cu); vst1q_u8(dstUv + x, cu);
+        }
+        for (; x < w; ++x) {
+          const uint8_t c0 = erhaiIspClampU8(y2d0[x], 16, 235);
+          const uint8_t c1 = erhaiIspClampU8(y2d1[x], 16, 235);
+          const uint8_t cu = erhaiIspClampU8(uv2d[x], 16, 240);
+          pY0[x] = c0; dY0[x] = c0;
+          pY1[x] = c1; dY1[x] = c1;
+          prevUv[x] = cu; dstUv[x] = cu;
+        }
+        continue;
+      }
+
+      for (uint32_t bx = 0; bx < uvW; ++bx) {
+        const uint32_t ox0 = bx * 2u;
+        const uint32_t ox1 = ox0 + 1u;
+        const int32_t y00 = y2d0[ox0], y01 = y2d0[ox1];
+        const int32_t y10 = y2d1[ox0], y11 = y2d1[ox1];
+        const int32_t cb2d = uv2d[ox0], cr2d = uv2d[ox1];
+        int32_t out00 = y00, out01 = y01, out10 = y10, out11 = y11;
+        int32_t cbOut = cb2d, crOut = cr2d;
+        const int32_t q00 = pY0[ox0], q01 = pY0[ox1], q10 = pY1[ox0], q11 = pY1[ox1];
+        const int32_t d00 = erhaiIspAbsI32(y00 - q00);
+        const int32_t d01 = erhaiIspAbsI32(y01 - q01);
+        const int32_t d10 = erhaiIspAbsI32(y10 - q10);
+        const int32_t d11 = erhaiIspAbsI32(y11 - q11);
+        const int32_t sad = d00 + d01 + d10 + d11;
+        const int32_t sumDiff = erhaiIspAbsI32((y00 + y01 + y10 + y11) - (q00 + q01 + q10 + q11));
+        if (sumDiff < blkT && sad < sadT) {
+          const int32_t aY = (sumDiff <= blkK) ? yMaxA : (((blkT - sumDiff) * ySlope) >> 8);
+          if (d00 < pixT) out00 = ((256 - aY) * y00 + aY * q00 + 128) >> 8;
+          if (d01 < pixT) out01 = ((256 - aY) * y01 + aY * q01 + 128) >> 8;
+          if (d10 < pixT) out10 = ((256 - aY) * y10 + aY * q10 + 128) >> 8;
+          if (d11 < pixT) out11 = ((256 - aY) * y11 + aY * q11 + 128) >> 8;
+
+          const int32_t pCb = prevUv[ox0];
+          const int32_t pCr = prevUv[ox1];
+          const int32_t dCb = erhaiIspAbsI32(cb2d - pCb);
+          const int32_t dCr = erhaiIspAbsI32(cr2d - pCr);
+          const int32_t dC = dCb > dCr ? dCb : dCr;
+          if (dC < uvTmT) {
+            const int32_t aU = (sumDiff <= blkK) ? uvMaxA : (((blkT - sumDiff) * uvSlope) >> 8);
+            cbOut = ((256 - aU) * cb2d + aU * pCb + 128) >> 8;
+            crOut = ((256 - aU) * cr2d + aU * pCr + 128) >> 8;
+          }
+        }
+        const uint8_t c00 = erhaiIspClampU8(out00, 16, 235);
+        const uint8_t c01 = erhaiIspClampU8(out01, 16, 235);
+        const uint8_t c10 = erhaiIspClampU8(out10, 16, 235);
+        const uint8_t c11 = erhaiIspClampU8(out11, 16, 235);
+        pY0[ox0] = c00; pY0[ox1] = c01; pY1[ox0] = c10; pY1[ox1] = c11;
+        dY0[ox0] = c00; dY0[ox1] = c01; dY1[ox0] = c10; dY1[ox1] = c11;
+        const uint8_t cbClamped = erhaiIspClampU8(cbOut, 16, 240);
+        const uint8_t crClamped = erhaiIspClampU8(crOut, 16, 240);
+        prevUv[ox0] = cbClamped; prevUv[ox1] = crClamped;
+        dstUv[ox0] = cbClamped; dstUv[ox1] = crClamped;
+      }
+      continue;
+    }
+#endif
 
     for (uint32_t bx = 0; bx < uvW; ++bx) {
       const uint32_t ox0 = bx * 2u;
@@ -1024,6 +1586,7 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
       dstW,   dstH,                  effBayer,
       mulR,   mulG,                  mulB,    erhaiIspAdaptCcm(baseCcm, noiseLevel),
       strips, is420v,                noiseLevel >= 96u ? 1 : 0,
+      1023u - black,
   };
 #ifdef __APPLE__
   const uint32_t totalBlocks = dstH / 2u;

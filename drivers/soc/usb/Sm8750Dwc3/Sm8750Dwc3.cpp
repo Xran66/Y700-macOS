@@ -2146,6 +2146,10 @@ bool repeaterTuning(bool host)
 bool repeaterMode(bool host)
 {
   using namespace sm8750hw;
+  if (!(gArgs.coldSteps & cold::kStepRepeater)) {
+    note("hand-off: eUSB2 repeater %s mode skipped (cold-steps bit 1 off)", host ? "host" : "device");
+    return true;
+  }
   const bool tuned = repeaterTuning(host);
   const uint8_t value = host ? kRptClk19p2 : 0;
   int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);

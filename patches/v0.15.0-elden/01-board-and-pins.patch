@@ -1,0 +1,738 @@
+diff --git a/boards/elden/board.toml b/boards/elden/board.toml
+new file mode 100644
+index 0000000..c44366c
+--- /dev/null
++++ b/boards/elden/board.toml
+@@ -0,0 +1,480 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Verified board contract for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P 16+512).
++# Every numeric value below comes from verified TB322FC DTB06/DTBO51, rawprogram0/4.xml,
++# live hardware probes, UNIXNU_elden, and elden-linux.
++
++[payload.adt]
++chip_id = "6050"
++unique_chip_id = "required"
++packed_data_ramdisk = true
++root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
++
++[adt.root.string]
++model = "Mac17,11"
++target-type = "K114c"
++target-sub-type = "K114cAP"
++compatible = "K114cAP"
++
++[adt.chosen.string]
++osenvironment = "main"
++crypto-hash-method = "sha2-384"
++owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
++boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
++
++[adt.chosen.u32]
++board-id = 4
++security-domain = 1
++kernel-ctrr-to-be-enabled = 0
++display-scale = 2
++
++[adt.chosen.bytes]
++boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
++syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
++mac-address-wifi0 = "025049414e01"
++
++[adt.chosen.asmb.u64]
++# Full SIP disable (CSR_DISABLE_FLAGS & ~CSR_ALLOW_APPLE_INTERNAL = 0x6f; matches retail `csrutil disable`)
++lp-sip0 = 0x6f
++
++[adt.chosen.asmb.u32]
++# Unauthenticated root (0x800) + CTRR off + boot-arg filtering off + Permissive Security
++# so userland `csrutil status` agrees with kernel csr_get_active_config() = 0x86f ("disabled.")
++lp-sip1 = 1
++lp-sip2 = 1
++lp-sip3 = 1
++lp-smb1 = 1
++
++[adt.defaults.u32]
++sleep-disabled = 1
++vmm-present = 0
++
++[adt.product.u32]
++udid-version = 2
++
++[adt.product.string]
++product-name = "Lenovo Legion Y700 Gen 4"
++product-soc-name = "Snapdragon 8 Elite"
++fdr-product-type = "Mac17,11"
++sub-product-type = "Mac17,11"
++
++# Verified from live ADB dumpsys display + dtbo_51.dts (nt36523/nt36536 3k 165Hz CPHY dual-DSI),
++# stock-elden.dts (elden_nt36523_csot_3k_dsc_vid), upstream-pengyuluo/sm8750-lenovo-elden.dts,
++# and panel-novatek-nt36536.c (CSOT PP8807HB1-1).
++[display.hidpi]
++vendor_id = 1552
++product_id = 34640
++# Presented landscape 0-deg desktop geometry (with native-gop-display-rotate=90) so macOS DisplayProductID-8750 gets 16:10 Retina modes.
++native_active = [3040, 1904]
++scales_percent = [150, 175, 200, 225, 250]
++
++[display.panel]
++model = "CSOT PP8807HB1-1"
++size_mm = [118, 189]
++active = [1904, 3040]
++on_commands = [
++    [0xff, 0x20], [0xfb, 0x01], [0x30, 0x50],
++    [0xff, 0x23], [0xfb, 0x01], [0x89, 0xa4],
++    [0xff, 0x26], [0xfb, 0x01], [0xcd, 0x8f, 0xa9, 0x00], [0xce, 0x8c, 0xa9, 0x00],
++    [0xff, 0x27], [0xfb, 0x01], [0x79, 0x22], [0xd0, 0x31], [0xd1, 0x08, 0x08], [0xd2, 0x08],
++    [0xff, 0xd0], [0xfb, 0x01], [0x00, 0x31], [0x09, 0xee], [0x1c, 0x77], [0x1d, 0x07],
++    [0xff, 0xe0], [0xfb, 0x01], [0xbb, 0x00],
++    [0xff, 0xf0], [0xfb, 0x01], [0xe6, 0x02],
++    [0xff, 0x10], [0xfb, 0x01],
++    [0x3b, 0x03, 0x4e, 0x1a, 0x04, 0x04, 0x01, 0x80, 0x36, 0x36],
++    [0x60, 0x00],
++    [0x90, 0x03, 0x00],
++    [0x91, 0xab, 0xa8, 0x00, 0x14, 0xd2, 0x00, 0x00, 0x00, 0x01, 0xb9, 0x00, 0x06, 0x05, 0x7a, 0x05, 0xb8],
++    [0x92, 0x10, 0xe0],
++    [0xb2, 0x91, 0x80],
++    [0xb3, 0x40],
++]
++
++[display.panel.chromaticity]
++red = [0.68, 0.32]
++green = [0.265, 0.69]
++blue = [0.15, 0.06]
++white = [0.3127, 0.329]
++
++[display.panel.dsc]
++version = [1, 2]
++bpc = 10
++bpp = 8
++slice = [476, 20]
++slices_per_link = 2
++block_prediction = true
++
++[display.panel.power]
++vddio = "ldob12"
++vsp_gpio = 72
++vsn_gpio = 73
++reset_gpio = 98
++# Matches stock-elden.dts reset sequence <0 11 1 1 0 3 1 10> after reset held low in panelOff
++on_ms = [2, 8, 11]
++reset_ms = [1, 3, 10]
++off_ms = [2, 8, 15]
++sleep_out_ms = 105
++display_on_ms = 40
++display_off_ms = 20
++sleep_in_ms = 65
++
++# 120 Hz MUST stay index 0 (UEFI default & NativeGopDisplay kModes[0]).
++[[display.panel.modes]]
++hz = 120
++horizontal_per_link = [138, 16, 16]
++vertical = [26, 4, 330]
++
++[[display.panel.modes]]
++hz = 165
++horizontal_per_link = [50, 16, 16]
++vertical = [26, 4, 50]
++
++[[display.panel.modes]]
++hz = 144
++horizontal_per_link = [50, 16, 16]
++vertical = [481, 4, 50]
++
++[[display.panel.modes]]
++hz = 90
++horizontal_per_link = [330, 16, 16]
++vertical = [26, 4, 50]
++
++[[display.panel.modes]]
++hz = 60
++horizontal_per_link = [138, 16, 16]
++vertical = [3426, 4, 330]
++
++[display.backlight]
++# Verified from UNIXNU_elden EldenBacklightResources.h + live I2C node 4-0076:
++# AW99706 on QUPv3 wrapper2 SE2 (I2C10, 0x00888000), SDA=GPIO8, SCL=GPIO9, HWEN=GPIO88.
++controller = "aw99706"
++tlmm = 0x0f100000
++se_base = 0x00888000
++i2c_pins = [[8, 9]]
++hwen_gpio = 88
++address = 0x76
++
++[touch]
++# Verified from dtbo_51.dts novatek@0 (novatek,NVT-ts-spi) + live spi0.0 + NVTCapacitivePen.
++controller = "novatek,NVT-ts-spi"
++irq_gpio = 162
++pen_support = true
++# Verified: novatek_ts_csot_3k_fw.bin (253,952 B, SPI4 GPIO48..51, IRQ=162, RST=98).
++
++[adsp]
++# Verified from TB322FC vendor_dtb_06.dts (note: adspslpi size is 0x3a80000, NOT erhai 0x5080000).
++image_base = 0x9ee00000
++image_size = 0x03a80000
++dtb_base = 0x9ed80000
++dtb_size = 0x80000
++smem = 0x81d00000
++smem_size = 0x200000
++mutex = 0x01f43000
++ipcc = 0x00406000
++aoss = 0x0c300000
++rsc_drv = 0x16520000
++rsc_tcs_offset = 0xd00
++cmd_db = 0x81c60000
++cmd_db_size = 0x20000
++soccp_base = 0x9ec00000
++soccp_size = 0x180000
++
++[audio]
++# Verified from TB322FC dtbo_51.dts + vendor_a.img /firmware/aw882xx_acf.bin + QRD_sun_sku2_acdb_cal.acdb:
++# Dual AW88461 SmartPA (PID 0x2308) on SE9 I2C (GPIO 4/5) at 0x34 and 0x37,
++# Secondary MI2S SD1 (GPIO 121..124), 48 kHz 2x32-bit (BCLK 3.072 MHz).
++# Hardware attenuation floor >= 107 raw steps (~-9 dB below stock profile 11) enforced in Aw88461Logic.h.
++enabled = true
++amp = "aw88461"
++interface = "mi2s_sd1"
++tlmm = 0x0f100000
++smmu = 0x15000000
++smmu_size = 0x100000
++pcm_stream_groups = [[0x1001, 0x80], [0x1041, 0x20]]
++i2c_pins = [[4, 5]]
++smartpa_addresses = [0x34, 0x37]
++amp_channels = [[0, 1]]
++tdm_pins = [121, 122, 123, 124]
++tdm_slots = 2
++slot_width = 32
++sample_rate = 48000
++speaker_mix = []
++
++[audio.capture]
++# Verified from TB322FC dtbo_51.dts + vendor_dtb_06.dts + vendor_a mixer_paths_sun_qrd_sku2.xml:
++# WCD939x dual analog mics (AMIC1 primary + AMIC4 secondary) over SoundWire TX (swr2) & RX (swr1).
++# Reset GPIO = TLMM GPIO 101; supplies = BOB1 (micbias) + L15B (1.8 V rx/tx/buck/px; NO ldoi2).
++channels = 2
++tx_master = 0x07630000
++rx_master = 0x06ad0000
++tx_macro = 0x06ae0000
++rx_macro = 0x06ac0000
++va_macro = 0x07660000
++lpi = 0x07760000
++tx_clock_pin = 0
++tx_data_pins = [1, 2, 14]
++rx_clock_pin = 3
++rx_data_pins = [4, 5]
++reset_pin = 101
++tx_uid = 3
++rx_uid = 4
++manufacturer = 0x0217
++part = 0x010e
++tx_dout_ports = 1
++tx_port_mapping = [2, 2, 3, 4]
++tx_sample_interval = [0, 1, 1, 3, 3]
++tx_offset1 = [0, 0, 0, 1, 1]
++tx_offset2 = [0, 0, 0, 0, 0]
++tx_lane = [255, 1, 2, 0, 0]
++micbias_mv = 2000
++adc_gain = 13
++decimator_gain_db = 28
++# Fixed analog paths: [AMIC, ADC, MICBIAS, TX_DEC] -> AMIC1/ADC1/BIAS1/DEC0 + AMIC4/ADC3/BIAS4/DEC1
++paths = [[1, 1, 1, 0], [4, 3, 4, 1]]
++supply_names = ["bobb1", "ldob15"]
++supply_mv = [0, 1800]
++ldo_ppids = [0x14e, 0x1cf]
++
++[power]
++# Dual USB-C UCSI ports verified via /sys/class/power_supply/ucsi1 & ucsi2.
++# OPlus SC8547A charge pump MUST remain disabled on elden.
++battery_layout = "lenovo-elden"
++glink_channel = "PMIC_RTR_ADSP_APPS"
++ucsi_connectors = [1, 2]
++pump_enabled = false
++
++[thermal]
++# Verified from UNIXNU_elden EldenAdcResources.h:
++# USB1: SID 7, AMUX 0x47 (Gen4); USB2: SID 1, AMUX 0x47 (Gen3).
++connectors = [
++    { name = "usb1-connector", label = "usb1_con_therm_adc", reg = 0x747, sid = 7, amux = 0x47, gen = 4, decimation = 340, settle_us = 200 },
++    { name = "usb2-connector", label = "usb2_con_therm_adc", reg = 0x147, sid = 1, amux = 0x47, gen = 3, decimation = 1360, settle_us = 200 },
++]
++
++[rtc]
++# Verified from elden-linux 0002-arm64-dts-qcom-sm8750-elden-pmk8550-rtc-offset.patch.
++sdam_offset = 0xb0
++
++[gpu]
++# Verified from vendor_dtb_06.dts (Adreno830v2, gmu@3d37000).
++memory = "paged"
++mapped_cap_mib = 0
++render_reserve_mib = 1536
++idle_mode = 2
++idle_ddr_level = 8
++
++[video]
++carveout_base = 0x9c300000
++carveout_size = 0x800000
++firmware_name = "qcom/sm8750/elden/vpu35_4v.mbn"
++firmware_path = "Sm8750Video-elden/vpu35_4v.mbn"
++enabled = true
++
++[sensors]
++# Verified from TB322FC vendor_dtb_06.dts (apps-smmu@15000000, compute-cb@1 CB3, stream_groups)
++# and 3-round hardware-verified ACCEL_MOUNT_MATRIX (det=+1).
++mount_matrix = [[0, -1, 0], [1, 0, 0], [0, 0, -1]]
++context_bank = 3
++stream_groups = [[0x1003, 0x80], [0x1043, 0x20]]
++esp_label = "macos_esp"
++esp_path = "EFI/DARWIN/erhai-sensors.pack"
++# Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000.
++# Live-verified against ABL reserved-memory FDT on TB322FC (16 GB RAM).
++reserved = [
++    ["gunyah-hyp", 0x80000000, 0x1200000],
++    ["cpucp", 0x81200000, 0x200000],
++    ["aop-image", 0x81c00000, 0x60000],
++    ["aop-cmd-db", 0x81c60000, 0x20000],
++    ["aop-tme-uefi-merged", 0x81c80000, 0x74000],
++    ["smem", 0x81d00000, 0x200000],
++    ["cpucp-scandump", 0x82000000, 0x380000],
++    ["adsp-mhi", 0x82380000, 0x20000],
++    ["soccp-sdi", 0x823a0000, 0x40000],
++    ["tz-stat", 0x82700000, 0x100000],
++    ["qdss", 0x82800000, 0x2000000],
++    ["dsm-partition-1", 0x84a00000, 0x4900000],
++    ["dsm-partition-2", 0x89300000, 0xa80000],
++    ["mpss", 0x8ba00000, 0xf600000],
++    ["q6-mpss-dtb", 0x9b000000, 0x80000],
++    ["ipa-fw", 0x9b080000, 0x10000],
++    ["ipa-gsi", 0x9b090000, 0xa000],
++    ["gpu-micro-code", 0x9b09a000, 0x2000],
++    ["spss", 0x9b0a0000, 0x1e0000],
++    ["camera", 0x9b300000, 0x800000],
++    ["camera-2", 0x9bb00000, 0x800000],
++    ["video", 0x9c300000, 0x800000],
++    ["cvp", 0x9cb00000, 0x700000],
++    ["cdsp", 0x9d200000, 0x1900000],
++    ["q6-cdsp-dtb", 0x9eb00000, 0x80000],
++    ["soccp", 0x9ec00000, 0x180000],
++    ["q6-adsp-dtb", 0x9ed80000, 0x80000],
++    ["adspslpi", 0x9ee00000, 0x3a80000],
++    ["hwfence-shbuf", 0xd4e23000, 0x2dd000],
++    ["tz-merged", 0xd8000000, 0x600000],
++    ["cont-splash", 0xfc800000, 0x2b00000],
++    ["llcc-lpi", 0xff800000, 0x800000],
++    ["ramoops", 0xc2000000, 0x400000],
++]
++
++# Verified from rawprogram0.xml (TB322FC 512 GB 22 GiB super layout; userdata is sda16).
++# DO NOT use erhai installer on this table without Stage 3 layout.py adaptation.
++[installer]
++disk = "/dev/sda"
++sector_bytes = 4096
++userdata_first_lba = 5972392
++alignment_bytes = 8388608
++android_gib = 16
++linux_root_gib = 60
++macos_nvram_mib = 8
++macos_gib = 64
++
++[[installer.protected]]
++number = 1
++first = 6
++last = 773
++name = "proinfo"
++
++[[installer.protected]]
++number = 2
++first = 774
++last = 901
++name = "lenovolock"
++
++[[installer.protected]]
++number = 3
++first = 902
++last = 77701
++name = "lenovocust"
++
++[[installer.protected]]
++number = 4
++first = 77702
++last = 81797
++name = "lenovoraw"
++
++[[installer.protected]]
++number = 5
++first = 81798
++last = 81799
++name = "ssd"
++
++[[installer.protected]]
++number = 6
++first = 81800
++last = 89991
++name = "persist"
++
++[[installer.protected]]
++number = 7
++first = 89992
++last = 90247
++name = "misc"
++
++[[installer.protected]]
++number = 8
++first = 90248
++last = 90375
++name = "keystore"
++
++[[installer.protected]]
++number = 9
++first = 90376
++last = 90503
++name = "frp"
++
++[[installer.protected]]
++number = 10
++first = 90504
++last = 5857671
++name = "super"
++
++[[installer.protected]]
++number = 11
++first = 5857672
++last = 5857687
++name = "vbmeta_system_a"
++
++[[installer.protected]]
++number = 12
++first = 5857688
++last = 5857703
++name = "vbmeta_system_b"
++
++[[installer.protected]]
++number = 13
++first = 5857704
++last = 5874087
++name = "metadata"
++
++[[installer.protected]]
++number = 14
++first = 5874088
++last = 5939623
++name = "rawdump"
++
++[[installer.protected]]
++number = 15
++first = 5939624
++last = 5972391
++name = "pstoredump"
++
++[boot.stage0]
++mailbox_base = 0x9cb00000
++boot_bytes = 0x6000000
++sdam_ppid = 0x071
++sdam_offset = 0x50
++sdam_stage_offset = 0x70
++
++[sleep]
++sdam_poll_offset = 0x68
++
++[usb.repeater]
++# elden uses external I2C5 NXP PTN3222 (@0x4f), NOT PMIC @0xfd00 eUSB2 repeater.
++tuning = []
++
++[usb.host]
++# elden has NO WCD9395 SBU switch; dual Type-C ports share usb@a600000 via TLMM GPIO29 mux.
++sbu_mux = "none-elden-ptn3222"
++sbu_i2c_bus = 0
++sbu_i2c_address = 0x0
++trace_sdam_offset = 0x72
++pon_log_ppids = [0x074, 0x075]
++
++# Route 1 (Locked Bootloader / Verified Green) contract verified against
++# winpc-assets/images/boot.img, vbmeta.img, and rawprogram4.xml.
++[boot.verified_avb]
++pubkey_sha1 = "2597c218aae470a130f61162feaae70afd97f011"
++algorithm = "SHA256_RSA4096"
++rollback_index = 0
++flags = 0
++chain_location = 3
++partition_bytes = 100663296
++lun = 4
++start_sector = 113318
++num_sectors = 24576
++
++# SM8750 SoC SPMI controller base addresses (sm8750-lenovo-elden.dts rear_flash led-sources=<1 4> -> ch0+ch3 mask 0x09, 500 mA cap).
++[adt.chosen.erhai-torch.u64]
++sid = 1
++base = 0xee00
++channel-mask = 0x09
++max-milliamps = 500
++spmi-core = 0x0c400000
++spmi-config = 0x0c42d000
++spmi-observer = 0x0c440000
++spmi-channels = 0x0c500000
++
++[input]
++# SM8750 PMK8550 PON KPDPWR (power) + RESIN (volume).
++pon_ppid = 0x013
++pon_power_bit = 0x80
++pon_vol_up_bit = 0x00
++pon_vol_down_bit = 0x40
++gpio_ppid = 0x18d
++gpio_vol_down_bit = 0x00
++gpio_vol_up_bit = 0x01
++
++[boot.menu]
++reboot_reason_ppid = 0x071
++reboot_reason_offset = 0x48
++reboot_reason_shift = 1
++reboot_mode_bootloader = 0x02
+diff --git a/boards/elden/gop.toml b/boards/elden/gop.toml
+new file mode 100644
+index 0000000..53cf8f4
+--- /dev/null
++++ b/boards/elden/gop.toml
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# NativeGopDisplay takes geometry from the boot console (TB322FC CSOT PP8807HB1-1 1904x3040).
++[arm-io.gop-display.string]
++compatible = "paravirtualizedgraphics,gpu"
++framebuffer-format = "x8r8g8b8"
++
++[arm-io.gop-display.u32]
++native-gop-display = 1
++framebuffer-width = 1904
++framebuffer-height = 3040
++framebuffer-stride = 7616
++panel-width-mm = 118
++panel-height-mm = 189
++
++[arm-io.gop-display.u64]
++framebuffer-base = 0xfc800000
++framebuffer-size = 0x2b00000
+diff --git a/boards/erhai/board.toml b/boards/erhai/board.toml
+index 529ef6c..8697b03 100644
+--- a/boards/erhai/board.toml
++++ b/boards/erhai/board.toml
+@@ -230,39 +230,39 @@ max_mv = 1256
+ 
+ [[wifi.firmware]]
+ name = "amss20.bin"
+-size = 6840384
+-sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
+-sbl_sha256 = "a195d51da0d80cc3727c0c22d84ba5286eff6e0c4f6540ed331fe733ea1bdb22"
++size = 6959168
++sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
++sbl_sha256 = "6e8eaa6ac576a867a1d2bbed4cfb9592f3bcdc27108d894f0204247ac50ead2e"
+ 
+ [[wifi.firmware]]
+ name = "phy_ucode20.elf"
+ size = 290816
+-sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
++sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+ 
+ [[wifi.firmware]]
+ name = "aux_ucode20.elf"
+ size = 61440
+-sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
++sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+ 
+ [[wifi.firmware]]
+ name = "bdwlan.elf"
+-size = 125264
+-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
++size = 125420
++sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+ 
+ [[wifi.firmware]]
+ name = "regdb.bin"
+ size = 24278
+-sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
++sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+ 
+ [[wifi.firmware]]
+ name = "qdss_trace_config_v2.cfg"
+-size = 6241
+-sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
++size = 6237
++sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+ 
+ # Linux sm8750-erhai.dts and the ABL reserved-memory and audio endpoints.
+ [adsp]
+ image_base = 0x9ee00000
+-image_size = 0x05080000
++image_size = 0x03a80000
+ dtb_base = 0x9ed80000
+ dtb_size = 0x80000
+ smem = 0x81d00000
+@@ -473,11 +473,11 @@ ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
+ # Linux sm8750-erhai.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down).
+ pon_ppid = 0x013
+ pon_power_bit = 0x80
+-pon_vol_up_bit = 0x40
+-pon_vol_down_bit = 0x00
++pon_vol_up_bit = 0x00
++pon_vol_down_bit = 0x40
+ gpio_ppid = 0x18d
+-gpio_vol_down_bit = 0x01
+-gpio_vol_up_bit = 0x00
++gpio_vol_down_bit = 0x00
++gpio_vol_up_bit = 0x01
+ 
+ [rtc]
+ # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
+@@ -756,12 +756,6 @@ product = "OnePlus Pad 3"
+ project_ids = ["24976", "24926"]
+ super_last_lba = 3228633
+ 
+-[[variants.wifi_firmware]]
+-name = "bdwlan.elf"
+-path = "opd2415/bdwlan.elf"
+-size = 125264
+-sha256 = "8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d"
+-
+ [boot]
+ # The SoCs this board exists with, as (SMEM SoC id, revision): the root qcom,msm-id every erhai overlay of the stock dtbo has.
+ # 0x26a SM8750, 0x27f SM8750P; bit 24 marks the part with the alternative thermal profile.
+diff --git a/image/erhai-persist.sh b/image/erhai-persist.sh
+index aae1a09..bf052ee 100644
+--- a/image/erhai-persist.sh
++++ b/image/erhai-persist.sh
+@@ -111,10 +111,14 @@ if [ ! -f "$dir/named" ]; then
+                 suffix=$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice |
+                     /usr/bin/sed -n 's/.*"IOPlatformUUID" = "\([0-9A-F]\{4\}\).*/\1/p' | /usr/bin/head -n 1)
+             fi
+-            if [ -n "$suffix" ] && /usr/sbin/scutil --set ComputerName "OnePlus Pad 2 Pro ($suffix)" &&
+-                /usr/sbin/scutil --set LocalHostName "OnePlus-Pad-2-Pro-$suffix"; then
++            pname=$(/usr/sbin/ioreg -p IODeviceTree -n product -r -d 1 |
++                /usr/bin/sed -n 's/.*"product-name" = <"\([^"]*\)">.*/\1/p' | /usr/bin/head -n 1)
++            [ -n "$pname" ] || pname="Lenovo Legion Y700 Gen 4"
++            hname=$(printf '%s' "$pname" | /usr/bin/tr ' ' '-')
++            if [ -n "$suffix" ] && /usr/sbin/scutil --set ComputerName "$pname ($suffix)" &&
++                /usr/sbin/scutil --set LocalHostName "$hname-$suffix"; then
+                 /usr/bin/touch "$dir/named"
+-                say "computer name OnePlus Pad 2 Pro ($suffix), local host name OnePlus-Pad-2-Pro-$suffix"
++                say "computer name $pname ($suffix), local host name $hname-$suffix"
+             fi
+         fi
+     fi
+diff --git a/pins/audio.lock.toml b/pins/audio.lock.toml
+index 4a98c7b..c3c96d7 100644
+--- a/pins/audio.lock.toml
++++ b/pins/audio.lock.toml
+@@ -11,3 +11,11 @@ image = "odm.img"
+ member = "/firmware/aw882xx_acf.bin"
+ size = 4976
+ sha256 = "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7"
++
++[[file]]
++board = "elden"
++name = "aw882xx_acf.bin"
++image = "vendor_a.img"
++member = "/firmware/aw882xx_acf.bin"
++size = 1792
++sha256 = "9f2a14b4148c7dc4bc54f3a38d859a4939101e0e32387a626d62237b88074bb4"
+diff --git a/pins/firmware.lock.toml b/pins/firmware.lock.toml
+index 60cc3e3..0896d43 100644
+--- a/pins/firmware.lock.toml
++++ b/pins/firmware.lock.toml
+@@ -7,6 +7,14 @@ console_offset = 0xA0000
+ console_size = 0x40000
+ secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+ 
++[elden]
++base = 0xA7000000
++size = 0x2A8000
++ramoops_base = 0xC2000000
++console_offset = 0x0
++console_size = 0x200000
++secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
++
+ [unixnu]
+ url = "https://github.com/UniXNU/UniXNU.git"
+ commit = "47657585ad2b357de7d544e7bd94057d0cef6c13"
+diff --git a/pins/vendor-firmware.lock.toml b/pins/vendor-firmware.lock.toml
+index 982f953..0a707db 100644
+--- a/pins/vendor-firmware.lock.toml
++++ b/pins/vendor-firmware.lock.toml
+@@ -9,8 +9,8 @@ stock_license_note = "Original vendor firmware from the OnePlus OTA. No standalo
+ path = "WCN7860/amss20.bin"
+ image = "modem.img"
+ member = "/image/peach/amss20.bin"
+-size = 6840384
+-sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
++size = 6959168
++sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -18,7 +18,7 @@ path = "WCN7860/phy_ucode20.elf"
+ image = "modem.img"
+ member = "/image/peach/phy_ucode20.elf"
+ size = 290816
+-sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
++sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -26,15 +26,15 @@ path = "WCN7860/aux_ucode20.elf"
+ image = "modem.img"
+ member = "/image/peach/aux_ucode20.elf"
+ size = 61440
+-sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
++sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+ path = "WCN7860/bdwlan.elf"
+ image = "odm.img"
+ member = "/etc/wifi/peach/bdwlan.elf"
+-size = 125264
+-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
++size = 125420
++sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -51,24 +51,24 @@ path = "WCN7860/regdb.bin"
+ image = "odm.img"
+ member = "/etc/wifi/peach/regdb.bin"
+ size = 24278
+-sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
++sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ # The touch application firmware is a property of the touch node in every dtbo overlay; ErhaiTouch downloads it at start.
+ [[file]]
+-path = "novatek/nt36536-xn242.bin"
+-image = "dtbo.img"
+-member = "nt36536@0/firmware-data-0"
+-size = 258048
+-sha256 = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
++path = "novatek/novatek_ts_csot_3k_fw.bin"
++image = "vendor_a.img"
++member = "/firmware/novatek_ts_csot_3k_fw.bin"
++size = 253952
++sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+ path = "WCN7860/qdss_trace_config_v2.cfg"
+ image = "modem.img"
+ member = "/image/peach/qdss_trace_config_v2.cfg"
+-size = 6241
+-sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
++size = 6237
++sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -118,3 +118,11 @@ member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
+ size = 4984
+ sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+ license = "LicenseRef-OnePlus-C34-Stock"
++
++[[file]]
++path = "Sm8750Video-elden/vpu35_4v.mbn"
++image = "vendor_a.img"
++member = "/firmware/vpu35_4v.mbn"
++size = 2392776
++sha256 = "a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e"
++license = "LicenseRef-Lenovo-TB322FC-Stock"

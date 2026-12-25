@@ -435,7 +435,7 @@ struct VdevStart {
 inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
 {
   wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
+  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, 32);
   if (cmd) {
     wmiPut(cmd, 0, start.vdevId);
     wmiPut(cmd, 2, start.beaconIntervalTu);
@@ -469,6 +469,10 @@ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t ca
     wmiPut(channel, 5, power << 8);
   }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
+  // TB322FC OEM vdev_start_add_mlo_params: 12-byte disabled non-MLO structure (tag 0x3d6) + empty partner array
+  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 12);
+  if (mlo) wmiPut(mlo, 0, (0x3d6u << 16) | 8u);
+  (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no partner links
   return wmiEnd(w);
 }
 
@@ -500,7 +504,7 @@ inline uint32_t assocBuildVdevUp(WmiWriter &w, uint8_t *buffer, uint32_t capacit
                                  const uint8_t *bssid)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdVdevUp);
-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, kWmiVdevUpWords);
+  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, 9);
   if (cmd) {
     wmiPut(cmd, 0, vdevId);
     wmiPut(cmd, 1, aid);
@@ -693,7 +697,7 @@ struct PeerAssoc {
 inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const PeerAssoc &assoc)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdPeerAssoc);
-  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, kWmiPeerAssocWords);
+  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, 62);
   if (cmd) {
     for (unsigned i = 0; i < 6; ++i) cmd[0 * 4 + i] = assoc.peer[i];
     wmiPut(cmd, 2, assoc.vdevId);
@@ -753,9 +757,12 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(heSets, 3u * i + 1, assoc.heRxMcs[i]);
     wmiPut(heSets, 3u * i + 2, assoc.heTxMcs[i]);
   }
-  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link parameters
+  // TB322FC OEM peer_assoc_add_mlo_params: 68-byte disabled non-MLO structure (tag 0x3d0)
+  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 68);
+  if (mlo) wmiPut(mlo, 0, (0x3d0u << 16) | 64u);
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no EHT rate sets
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link partners
+  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no TID-to-link map
   return wmiEnd(w);
 }
 

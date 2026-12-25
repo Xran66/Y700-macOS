@@ -35,7 +35,11 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
     [PbmChargeCounter] = {PBM_OP_BATTERY_GET, 14, 15, F_LAYOUT},
     [PbmTimeToFull] = {PBM_OP_BATTERY_GET, 19, 20, F_LAYOUT},
     [PbmTimeToEmpty] = {PBM_OP_BATTERY_GET, 20, 21, F_LAYOUT},
+#ifdef ELDEN_POWER_READONLY
+    [PbmChargeEnable] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT},
+#else
     [PbmChargeEnable] = {PBM_OP_BATTERY_GET, 24, NA, F_LAYOUT},
+#endif
     [PbmCycles] = {PBM_OP_BATTERY_GET, 15, 16, F_LAYOUT | F_SLOW},
     [PbmDesign] = {PBM_OP_BATTERY_GET, 16, 17, F_LAYOUT | F_SLOW},
     [PbmFull] = {PBM_OP_BATTERY_GET, 17, 18, F_LAYOUT | F_SLOW},
@@ -50,12 +54,29 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
     [PbmProbe12] = {PBM_OP_BATTERY_GET, 12, 12, F_PROBE},
     [PbmProbe13] = {PBM_OP_BATTERY_GET, 13, 13, F_PROBE},
     [PbmChargeLimitMax] = {PBM_OP_BATTERY_GET, 11, 11, F_SLOW},
+#ifdef ELDEN_POWER_READONLY
+    [PbmAuth] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT | F_SLOW},
+    [PbmHmac] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT | F_SLOW},
+    [PbmUsbCid] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
+    [PbmUsbFastType] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
+    [PbmUsbPpsStatus] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
+    [PbmUsbPpsMax] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
+    [PbmWlsOnline] = {PBM_OP_WLS_GET, 0, 0, 0},
+    [PbmWlsVoltage] = {PBM_OP_WLS_GET, 1, 1, 0},
+    [PbmWlsCurrent] = {PBM_OP_WLS_GET, 3, 3, 0},
+    [PbmWlsCurrentMax] = {PBM_OP_WLS_GET, 8, 8, 0},
+#else
     [PbmAuth] = {PBM_OP_BATTERY_GET, 30, NA, F_LAYOUT | F_SLOW},
     [PbmHmac] = {PBM_OP_BATTERY_GET, 40, NA, F_LAYOUT | F_SLOW},
     [PbmUsbCid] = {PBM_OP_USB_GET, 21, NA, F_LAYOUT},
     [PbmUsbFastType] = {PBM_OP_USB_GET, 26, NA, F_LAYOUT},
     [PbmUsbPpsStatus] = {PBM_OP_USB_GET, 33, NA, F_LAYOUT},
     [PbmUsbPpsMax] = {PBM_OP_USB_GET, 36, NA, F_LAYOUT},
+    [PbmWlsOnline] = {PBM_OP_WLS_GET, NA, NA, 0},
+    [PbmWlsVoltage] = {PBM_OP_WLS_GET, NA, NA, 0},
+    [PbmWlsCurrent] = {PBM_OP_WLS_GET, NA, NA, 0},
+    [PbmWlsCurrentMax] = {PBM_OP_WLS_GET, NA, NA, 0},
+#endif
 };
 
 static void header(uint8_t *out, uint32_t type, uint32_t opcode)

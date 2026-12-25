@@ -178,10 +178,19 @@ struct Port {
   uint64_t txBytes = 0, rxBytes = 0;
   unsigned txTimeouts = 0, cancels = 0, aborts = 0, droppedPackets = 0, dropped = 0, ibs = 0;
   H4Decoder dec;
-  static constexpr unsigned kQueue = 4;
-  uint8_t ev[kQueue][2 + 255] = {};
+  static constexpr unsigned kQueue = 8;
+  uint8_t ev[kQueue][3 + 255] = {};
   uint16_t evLen[kQueue] = {};
+  uint8_t evType[kQueue] = {};
   unsigned evHead = 0, evCount = 0;
+  bool capturePeri = false;
+  bool chipSleeping = false;
+  bool pendingWakeAck = false;
+  // Live raw H4 packet-boundary tracker so IBS bytes (0xfc/0xfd/0xfe) are stripped & ACKed only at H4 boundaries.
+  uint8_t rawH4Type = 0;
+  uint8_t rawH4HdrNeed = 0, rawH4HdrGot = 0;
+  uint8_t rawH4Hdr[4] = {};
+  uint32_t rawH4BodyNeed = 0;
   uint8_t *raw = nullptr;              // the owner's capture: raw bytes instead of the decoder
   size_t rawCap = 0, rawHave = 0;
   uint64_t backpressurePolls = 0;
@@ -206,15 +215,70 @@ inline bool sePoll(const Port &p, uint32_t off, uint32_t mask, bool set, unsigne
 inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
 {
   if (p.raw) {
-    for (size_t i = 0; i < n && p.rawHave < p.rawCap; ++i) p.raw[p.rawHave++] = bytes[i];
+    for (size_t i = 0; i < n; ++i) {
+      const uint8_t b = bytes[i];
+      if (p.capturePeri && p.rawH4HdrNeed == 0 && p.rawH4BodyNeed == 0) {
+        if (b == kIbsWakeInd) {
+          ++p.ibs;
+          p.chipSleeping = false;
+          p.pendingWakeAck = true;
+          continue;
+        }
+        if (b == kIbsSleepInd) {
+          ++p.ibs;
+          p.chipSleeping = true;
+          continue;
+        }
+        if (b == kIbsWakeAck) {
+          ++p.ibs;
+          p.chipSleeping = false;
+          continue;
+        }
+        p.rawH4Type = b;
+        p.rawH4HdrGot = 0;
+        if (b == kH4Event) p.rawH4HdrNeed = 2;
+        else if (b == kH4Acl) p.rawH4HdrNeed = 4;
+        else if (b == kH4Sco) p.rawH4HdrNeed = 3;
+        else if (b == 0x05u) p.rawH4HdrNeed = 4;
+        else p.rawH4HdrNeed = 0;
+      } else if (p.capturePeri) {
+        if (p.rawH4HdrNeed > 0) {
+          p.rawH4Hdr[p.rawH4HdrGot++] = b;
+          if (p.rawH4HdrGot >= p.rawH4HdrNeed) {
+            if (p.rawH4Type == kH4Event) p.rawH4BodyNeed = p.rawH4Hdr[1];
+            else if (p.rawH4Type == kH4Acl) p.rawH4BodyNeed = uint32_t(p.rawH4Hdr[2]) | (uint32_t(p.rawH4Hdr[3]) << 8);
+            else if (p.rawH4Type == kH4Sco) p.rawH4BodyNeed = p.rawH4Hdr[2];
+            else if (p.rawH4Type == 0x05u) p.rawH4BodyNeed = (uint32_t(p.rawH4Hdr[2]) | (uint32_t(p.rawH4Hdr[3]) << 8)) & 0x3fffu;
+            else p.rawH4BodyNeed = 0;
+            p.rawH4HdrNeed = 0;
+            p.rawH4HdrGot = 0;
+          }
+        } else if (p.rawH4BodyNeed > 0) {
+          --p.rawH4BodyNeed;
+        }
+      }
+      if (p.rawHave < p.rawCap) p.raw[p.rawHave++] = b;
+    }
     return;
   }
   p.dec.feed(bytes, n, [&p](uint8_t type, const uint8_t *pkt, size_t len) {
     if (!pkt) {
       ++p.ibs;
+      if (p.capturePeri && (type == kIbsWakeAck || type == kIbsWakeInd || type == kIbsSleepInd)) {
+        if (p.evCount == Port::kQueue) {
+          p.evHead = (p.evHead + 1) % Port::kQueue;
+          --p.evCount;
+          ++p.droppedPackets;
+        }
+        const unsigned at = (p.evHead + p.evCount) % Port::kQueue;
+        p.evType[at] = type;
+        p.evLen[at] = 0;
+        ++p.evCount;
+      }
       return;
     }
-    if (type != kH4Event || len > sizeof p.ev[0]) {
+    const bool want = (type == kH4Event) || (p.capturePeri && type == kH4PeriEvent);
+    if (!want || len > sizeof p.ev[0]) {
       ++p.droppedPackets;
       return;
     }
@@ -226,6 +290,7 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
     const unsigned at = (p.evHead + p.evCount) % Port::kQueue;
     for (size_t i = 0; i < len; ++i) p.ev[at][i] = pkt[i];
     p.evLen[at] = uint16_t(len);
+    p.evType[at] = type;
     ++p.evCount;
   });
 }
@@ -354,11 +419,50 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
 }
 
 // The next HCI event: its length, 0 at the timeout, negative when cancelled.
+inline int portPeriEvent(Port &p, uint8_t &typeOut, uint8_t *out, size_t cap, unsigned timeoutMs)
+{
+  const Hw &hw = *p.hw;
+  const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
+  for (;;) {
+    if (p.evCount) {
+      const unsigned at = p.evHead;
+      p.evHead = (p.evHead + 1) % Port::kQueue;
+      --p.evCount;
+      const uint8_t t = p.evType[at];
+      const size_t n = p.evLen[at];
+      if (n > cap) return -1;
+      for (size_t i = 0; i < n; ++i) out[i] = p.ev[at][i];
+      typeOut = t;
+      return isIbs(t) ? 1 : int(n);
+    }
+    if (cancelled(hw)) return kBtCancelled;
+    if (portPoll(p)) continue;
+    if (hw.nowUs(hw.ctx) >= deadline) return 0;
+    hw.udelay(hw.ctx, 20);
+  }
+}
+
 inline int portEvent(Port &p, uint8_t *out, size_t cap, unsigned timeoutMs)
 {
   const Hw &hw = *p.hw;
   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
   for (;;) {
+    while (p.evCount && p.evType[p.evHead] != kH4Event) {
+      const uint8_t t = p.evType[p.evHead];
+      p.evHead = (p.evHead + 1) % Port::kQueue;
+      --p.evCount;
+      if (p.capturePeri) {
+        if (t == kIbsWakeInd) {
+          p.chipSleeping = false;
+          const uint8_t ack = kIbsWakeAck;
+          (void)portSend(p, &ack, 1, 50);
+        } else if (t == kIbsSleepInd) {
+          p.chipSleeping = true;
+        } else if (t == kIbsWakeAck) {
+          p.chipSleeping = false;
+        }
+      }
+    }
     if (p.evCount) {
       const unsigned at = p.evHead;
       p.evHead = (p.evHead + 1) % Port::kQueue;
@@ -462,7 +566,20 @@ inline SetupIo portSetupIo(PortSetup &ps)
   io.ctx = &ps;
   io.send = [](void *c, const uint8_t *b, size_t n) {
     PortSetup *s = static_cast<PortSetup *>(c);
-    return portSend(*s->port, b, n, 2000) ? -1 : 0;
+    Port &p = *s->port;
+    if (p.capturePeri && p.chipSleeping && !(n == 1 && isIbs(b[0]))) {
+      const uint8_t w = kIbsWakeInd;
+      if (portSend(p, &w, 1, 100)) return -1;
+      uint8_t t = 0, tmp[16];
+      for (unsigned k = 0; k < 32; ++k) {
+        const int r = portPeriEvent(p, t, tmp, sizeof tmp, 100);
+        if (r <= 0) break;
+        if (t == kIbsWakeAck) { p.chipSleeping = false; break; }
+        if (t == kIbsWakeInd) { p.chipSleeping = false; const uint8_t a = kIbsWakeAck; (void)portSend(p, &a, 1, 50); }
+      }
+      p.chipSleeping = false;
+    }
+    return portSend(p, b, n, 2000) ? -1 : 0;
   };
   io.drain = [](void *c, unsigned ms) { return portDrain(*static_cast<PortSetup *>(c)->port, ms) ? -1 : 0; };
   io.event = [](void *c, uint8_t *ev, size_t cap, unsigned ms) {
@@ -484,6 +601,12 @@ inline SetupIo portSetupIo(PortSetup &ps)
     return f && f->read ? f->read(f->ctx, name, off, to, n) : -1;
   };
   io.step = [](void *c, int step, const char *what) { announce(*static_cast<PortSetup *>(c)->port->hw, step, what); };
+  io.periEvent = [](void *c, uint8_t *typeOut, uint8_t *ev, size_t cap, unsigned ms) {
+    uint8_t t = 0;
+    const int n = portPeriEvent(*static_cast<PortSetup *>(c)->port, t, ev, cap, ms);
+    if (typeOut) *typeOut = t;
+    return n;
+  };
   return io;
 }
 
@@ -750,8 +873,11 @@ inline int controllerUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &
   b.setup = SetupResult();
   b.port.hw = &hw;
   PortSetup ps{&b.port, &fw};
+  b.port.capturePeri = o.setup.wcn7861;
+  b.port.chipSleeping = false;
   const SetupIo io = portSetupIo(ps);
   const int rc = qcaSetup(io, o.setup, b.setup, nvm, nvmCap);
+  b.port.capturePeri = false;
   if (rc) {
     safeOff(b, hw, o);
     return kBtSetup;

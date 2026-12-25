@@ -1096,7 +1096,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
 constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
 constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
                    kDpBankVdevCheck = 1u << 14;
-constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
+// TB322FC (elden) OEM STA index bank 0x00000204 (clears AddrY & VdevCheck per elden r92/r98).
+constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup;
 // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
 // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
 // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite

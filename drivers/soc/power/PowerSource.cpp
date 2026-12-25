@@ -161,13 +161,20 @@ public:
         setExternalConnected(r.external);
         setExternalChargeCapable(online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
+            || (pagani_bm_has(&b, PbmWlsCurrent) && v[PbmWlsCurrent] > 0)
+            || (pagani_bm_has(&b, PbmWlsCurrentMax) && v[PbmWlsCurrentMax] > 0)
             || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink)));
         setIsCharging(charging);
         chargeReason(erhaipower::notChargingReason(p, view));
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
+#ifdef ELDEN_POWER_READONLY
+        OSString *device = OSString::withCString("lenovo-battmgr");
+        OSString *manufacturer = OSString::withCString("Lenovo");
+#else
         OSString *device = OSString::withCString("oplus-battmgr");
         OSString *manufacturer = OSString::withCString("OnePlus");
+#endif
         property("DeviceName", device); property("Manufacturer", manufacturer);
         if (packSerial) property("Serial", packSerial);
         OSSafeReleaseNULL(device); OSSafeReleaseNULL(manufacturer);
