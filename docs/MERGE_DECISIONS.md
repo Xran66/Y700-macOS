@@ -55,26 +55,55 @@ binary patches were only consulted to confirm intent.
   bug (`authentication user has empty password`).
   Verified: `platform-keystore` host test (all assertions) passes.
 
-## Optimisation candidates found while merging
+## Optimisation applied in this merge (second commit)
 
-1. **Refresh reporting (miaoyu's `gop.cpp` finding).** chenyuhao's
-   `NativeGopDisplay::createDisplayAttributes` builds the single timing element
-   from `kModes[0]`'s blanking while using `fRefreshHz` as the rate. The two
-   disagree after a dynamic switch and WindowServer sees one timing ID only.
-   miaoyu publishes every mode as its own `IOAVTimingElement` (timing IDs
-   1000..1003, score = mode order, active mode first) and maps
-   `set_digital_out_mode(timingID)` to the DPU switch. Porting that pattern
-   onto chenyuhao's 5 modes/enum would make the system's own Displays pane able
-   to change the rate and eliminate the `kModes[0]` descriptor mismatch.
-   (Not included in this commit: it overlaps chenyuhao's sysctl-based path and
-   needs an on-device test.)
-2. **PPS charge-reading filter** (miaoyu `ChargeReading.h`, see table): adopt
-   the `suspect` rule into `EldenStatus` so a PD/PPS sample with 9–12 mA does
-   not show a near-zero charge power.
-3. **Mode table duplication:** board.toml mode list is the source for the
-   generated `kModes`; keep 120 Hz first (chenyuhao: 120/165/144/90/60) and do
-   not re-order — miaoyu lists 120/60/90/165 but the chenyuhao order is what
-   `modeIndex(forHz:)` expects.
-4. **Panel variants:** the tree keeps both `boards/elden` (PP8807HB1-1) and
-   `boards/erhai` (XN242 / NT36536E for miaoyu's batch); the build profile
-   chooses the matching board. Do not cross-apply panel init tables.
+1. **Timing element matches the reported rate** — `NativeGopDisplay.cpp`
+   `createDisplayAttributes`: the single timing element used to be built from
+   `kModes[0]`'s blanking even when `fRefreshHz` was another mode's (e.g. after
+   `sm8750-dpu-mode` selects 165 Hz, or after `vsyncAction` follows a switch).
+   It now picks the `sm8750dpu::Mode` whose `hz == fRefreshHz` (falling back to
+   `kModes[0]` as before when none matches).  This is the small, source-level
+   part of miaoyu's "active timing first" finding; the full multi-timing-element
+   publication (timing IDs 1000..1003) is still a candidate — it has to be
+   wired together with chenyuhao's sysctl + `elden-refreshd` path and verified
+   on device.
+   Verified: `drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp` →
+   `ok: 2908 checks, 0 failures`.
+2. **PPS charge-reading filter** — `tools/EldenStatus/EldenStatus.swift`:
+   a VBUS/IBUS sample with `VBUS < 3.0 V` or `IBUS <= 15 mA` (the PD PPS
+   sensor artefact miaoyu documented: 9–12 mA / ~1 V) is no longer multiplied
+   into a near-zero input power; the port's power shows 0 and the battery's
+   net `packPowerW` is the reading.  Same rule as miaoyu's `ChargeReading.h`
+   on both USB-C ports.
+
+## Remaining candidates (not applied here)
+
+1. **Full multi-mode TimingElements** (miaoyu `gop.cpp`: publish every mode as
+   its own IOAVTimingElement, timing IDs 1000..1003, score = mode order, active
+   mode first) so the system Displays pane can change the rate directly and
+   `set_digital_out_mode(timingID)` maps to the DPU switch.  chenyuhao currently
+   publishes one timing and switches via `machdep.sm8750_dpu_mode` +
+   `elden-refreshd`; the two must be reconciled and tested on device.
+2. **Mode table ordering** — keep 120 Hz first (`boards/elden/board.toml`
+   order 120/165/144/90/60) because `modeIndex(forHz:)` in `elden-refreshd`
+   and the GOP `kModes[0]` default depend on it.  (miaoyu's 120/60/90/165 order
+   must NOT be copied over blindly.)
+3. **Panel variants** — the tree keeps both `boards/elden` (PP8807HB1-1) and
+   `boards/erhai` (XN242/NT36536E for miaoyu's batch); the build profile picks
+   the matching board.  Do not cross-apply panel init tables (the two panel
+   batches have different DSCs and on-commands).
+4. **miaoyu-only boot menu additions** (not merged): the EDL boot action
+   (`ErhaiEnterEdl`, SCM dload cookie via QCOM_SCM IO_WRITE at 0x01fd9000) and
+   `allow_empty_password` seed option (`image/seed_settings.py`) and the
+   `ERHAI_PRODUCT_CACHE` env override / TCG QEMU fallback.  They are build-host
+   or emergency-menu conveniences — not part of the normal boot path.  v0.15.0
+   already has Android/Fastboot menu actions.
+
+## Provenance note
+
+`patches/v0.15.0-elden/` is kept byte-for-byte as chenyuhao0628's series (the
+test suite reads it for regression invariants).  The working tree starts from
+v0.15.0 + that series; later merge fix-ups (the AppleKeyStore port, the two
+optimisations above, gate scoping) are source edits on top of it, not appended
+to the patch files.  `docs/MERGE_OWNED_FILES.txt` lists the files the merge
+owns for the docs/privacy gate.

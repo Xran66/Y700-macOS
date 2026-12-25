@@ -3986,7 +3986,14 @@ bool NativeGopDisplay::createDisplayAttributes()
                   appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
                 break;
         } else {
+            // Publish the timing whose blanking matches the rate we report.  With sm8750-dpu-mode
+            // selecting another boot mode (or after vsyncAction has followed a switch) fRefreshHz is
+            // not kModes[0].hz; the old fixed &kModes[0] descriptor then described 120 Hz blanking
+            // under a different rate.  Fall back to the first mode (unchanged behaviour) if none matches.
             const sm8750dpu::Mode *mode = &sm8750dpu::kModes[0];
+            for (const sm8750dpu::Mode &m : sm8750dpu::kModes) {
+                if (m.hz == fRefreshHz) { mode = &m; break; }
+            }
             if (!appendTiming(timings, timingColors, kTimingID, width, height, fRefreshHz, mode))
                 break;
             const uint64_t productID = fBuiltin ? sm8750dpu::kBuiltinProductId : sm8750dpu::kProductId;

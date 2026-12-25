@@ -197,14 +197,23 @@ struct EldenSnapshot {
                 s.packPowerW = s.packVoltageV * s.packCurrentA
             }
             s.longOnline = (IOKitReader.int64(ep, "ExternalOnline") ?? 0) != 0
-            let lv = Double(IOKitReader.int64(ep, "VBUSMicrovolts") ?? 0) / 1_000_000.0
-            let la = Double(max(0, IOKitReader.int64(ep, "IBUSMicroamps") ?? 0)) / 1_000_000.0
-            s.longPowerW = lv * la
+            let lvRaw = IOKitReader.int64(ep, "VBUSMicrovolts") ?? 0
+            let laRaw = max(0, IOKitReader.int64(ep, "IBUSMicroamps") ?? 0)
+            let lv = Double(lvRaw) / 1_000_000.0
+            let la = Double(laRaw) / 1_000_000.0
+            // PD PPS can leave the input current sensor at 9-12 mA (and one connector can read
+            // ~1 V).  Such a sample is not a real input measurement; report no input power for
+            // it and let the battery's net power (packPowerW) be the reading, as miaoyu's
+            // ChargeReading.h does for the menu bar.
+            let lvSuspect = lvRaw < 3_000_000 || laRaw <= 15_000
+            s.longPowerW = lvSuspect ? 0 : lv * la
             if let shortOn = IOKitReader.int64(ep, "ShortPortOnline") {
                 s.shortOnline = shortOn != 0
-                let sv = Double(IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0) / 1_000_000.0
-                let sa = Double(max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)) / 1_000_000.0
-                s.shortPowerW = sv * sa
+                let svRaw = IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0
+                let saRaw = max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)
+                let sv = Double(svRaw) / 1_000_000.0
+                let sa = Double(saRaw) / 1_000_000.0
+                s.shortPowerW = (svRaw < 3_000_000 || saRaw <= 15_000) ? 0 : sv * sa
             }
             s.chargeCtrlEnabled = IOKitReader.bool(ep, "EldenChargeCtrlEnabled") ?? false
             s.chargeModeCode = Int(IOKitReader.int64(ep, "EldenChargeModeCode") ?? 0)
