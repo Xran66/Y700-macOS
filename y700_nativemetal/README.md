@@ -56,4 +56,17 @@ Boot format note: the Y700 ABL rejects `boot-hook.py --no-android` v2 images
 when flashed to `boot_a`/`boot_b` (they only work with `fastboot boot`). The
 persistent image is the elden-style layout: `mkbootimg` v3 header relabelled to
 v4 (`header_size=1584`, `header_version=4`, `signature_size=0`) with no AVB
-footer.
+footer. See [BOOT_IMAGE.md](BOOT_IMAGE.md) for the exact header field table,
+standalone-kernel layout (Stage0 + BootShim), `mkbootimg` relabel commands,
+verification and pitfalls. `bootimg.py` is the shared packer:
+
+```sh
+python3 y700_nativemetal/bootimg.py build     # compose from /root/y700-build -> candidate/boot-elden-v4.img
+python3 y700_nativemetal/bootimg.py inspect y700_nativemetal/candidate/boot-elden-v4.img
+python3 y700_nativemetal/bootimg.py extract --image boot-elden-v4.img --output standalone.Image
+python3 y700_nativemetal/bootimg.py wrap --kernel standalone.Image --output boot-elden-v4.img
+```
+
+`build_image.py` calls `bootimg.build_boot_image()`; rebuilding the boot image
+is only needed when the standalone kernel (`stage0.bin` / `boot-esp-persistent.img`)
+changes — bundle, kext and boot-arg changes live in `BOOT.BIN` (ESP).

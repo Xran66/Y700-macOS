@@ -218,6 +218,10 @@ python3 y700_nativemetal/build_image.py --bundle /tmp/nm_bundle_build/dist/Nativ
 #   flash.sh / SHA256SUMS.txt / README.txt
 ```
 
+- `boot-elden-v4.img` 的格式细节、头部字段表、`mkbootimg` v3→v4 relabel 等效命令、单独重打/校验工具
+  `y700_nativemetal/bootimg.py`（`build|inspect|wrap|extract`）见
+  [`y700_nativemetal/BOOT_IMAGE.md`](y700_nativemetal/BOOT_IMAGE.md)。只有 standalone 内核
+  （`stage0.bin` / `boot-esp-persistent.img`）变化才需要重打 boot 镜像。
 - 本次 `boot-elden-v4.img` 没变（`f86c3bd2…`），只需刷 ESP：
   `fastboot flash macos_esp y700_nativemetal/candidate/esp-nativemetal.sparse` 然后
   `fastboot reboot`（或在系统内用 `boot-switch next fastboot`；串口 `erhai>` 控制台可

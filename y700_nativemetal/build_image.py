@@ -32,7 +32,6 @@ import os
 import plistlib
 import runpy
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -40,12 +39,14 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootimg  # noqa: E402  (shared boot image packer: y700_nativemetal/bootimg.py)
+
 REPO = ROOT / "y700-macos"
 INPUTS = ROOT / "inputs"
 OUTPUT = Path("/root/y700-build")
 ESP_FIRST_LBA = 41467904
 ESP_BLOCKS = 262144          # 1 GiB / 4096
-BOOT_CAPACITY = 100663296    # 96 MiB boot_a/boot_b
 DEFAULT_SECTORS = 17039360   # 65 GiB macos partition
 
 
@@ -228,46 +229,15 @@ def make_version_record(build_dir: Path) -> dict:
 
 
 def make_boot_image(build_dir: Path, output: Path) -> Path:
-    """Generate the elden-style boot image: raw standalone kernel in a v3 header relabelled v4, no AVB footer."""
-    hook = runpy.run_path(str(REPO / "tools/boot-hook.py"))
-    board = hook["load_board_config"](REPO / "boards/erhai/board.toml", REPO / "boards/erhai/gop.toml")
-    stage0 = (build_dir / "stage0.bin").read_bytes()
-    meta_pos = hook["validate_stage0_template"](stage0)
-    uefi = hook["read_uefi_input"]((build_dir / "boot-esp-persistent.img").read_bytes())
-    kernel = hook["compose_standalone"](stage0, meta_pos, uefi["shim"], board)
-    if len(kernel) > BOOT_CAPACITY:
-        raise SystemExit(f"standalone kernel {len(kernel)} exceeds boot capacity")
-    header = bytearray(4096)
-    struct.pack_into("<8sII", header, 0, b"ANDROID!", len(kernel), 0)
-    struct.pack_into("<I", header, 16, 0x1A000174)   # os_version 13.0.0 / 2023-04
-    struct.pack_into("<I", header, 20, 1584)         # v4 header size
-    struct.pack_into("<I", header, 40, 4)            # header_version = 4
-    struct.pack_into("<I", header, 1580, 0)          # signature_size = 0 (no boot signature)
-    image = bytes(header) + kernel + bytes(-len(kernel) % 4096)
-    if len(image) > BOOT_CAPACITY:
-        raise SystemExit("boot image exceeds 96 MiB boot_a/boot_b limit")
-    if image[-4:] == b"AVBf":
-        raise SystemExit("boot image must not carry an AVB footer")
-    path = output / "boot-elden-v4.img"
-    path.write_bytes(image)
-    return path
+    """Generate the elden-style boot image (v3 header relabelled v4, no AVB footer).
+
+    The packing logic lives in bootimg.py so the boot image can be rebuilt or
+    inspected on its own (`python3 y700_nativemetal/bootimg.py build`).
+    """
+    return bootimg.build_boot_image(build_dir, output / bootimg.IMAGE_NAME)
 
 
-def verify_boot_image(path: Path) -> dict:
-    data = path.read_bytes()
-    if data[:8] != b"ANDROID!":
-        raise SystemExit("boot image magic missing")
-    ks, rs = struct.unpack_from("<II", data, 8)
-    hsize, = struct.unpack_from("<I", data, 20)
-    hver, = struct.unpack_from("<I", data, 40)
-    sig, = struct.unpack_from("<I", data, 1580)
-    if hver != 4 or hsize != 1584 or sig != 0 or rs != 0:
-        raise SystemExit(f"unexpected boot header: v{hver} size={hsize} sig={sig} ramdisk={rs}")
-    if len(data) != 4096 + ((ks + 4095) // 4096) * 4096:
-        raise SystemExit("boot image has trailing bytes")
-    if len(data) > BOOT_CAPACITY:
-        raise SystemExit("boot image exceeds 96 MiB")
-    return {"bytes": len(data), "kernel_bytes": ks, "sha256": sha256_file(path)}
+verify_boot_image = bootimg.verify_boot_image
 
 
 def build_esp(output: Path, boot_bin: Path, version: dict, boot_image: Path) -> Path:
